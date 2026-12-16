@@ -415,6 +415,9 @@ mod data {
         /// File updated time.
         mtime: SystemTime,
 
+        /// File size.
+        len: u64,
+
         file_type: FileType,
 
         /// Content's hash value, only available if user request compare file
@@ -432,6 +435,7 @@ mod data {
 
             PathData {
                 mtime: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                len: metadata.len(),
                 file_type: metadata.file_type(),
                 hash: data_builder
                     .build_hasher
@@ -493,10 +497,14 @@ mod data {
         fn compare_to_kind(old: Option<&PathData>, new: Option<&PathData>) -> Option<EventKind> {
             match (old, new) {
                 (Some(old), Some(new)) => {
-                    if new.mtime > old.mtime {
+                    // An mtime that goes back is a change too: a restored file, or `cp -p`.
+                    if new.mtime != old.mtime {
                         Some(EventKind::Modify(ModifyKind::Metadata(
                             MetadataKind::WriteTime,
                         )))
+                    } else if new.len != old.len {
+                        // Two writes within one tick of the file system clock.
+                        Some(EventKind::Modify(ModifyKind::Data(DataChange::Size)))
                     } else if new.hash != old.hash {
                         Some(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
                     } else {
@@ -1067,6 +1075,46 @@ mod tests {
             "the file wasn't modified"
         );
         rx.wait_unordered_exact([expected(&path).modify().multiple()]);
+    }
+
+    /// A change is reported also when the mtime goes back, or when only the size changes, without
+    /// comparing contents.
+    #[test]
+    fn modify_file_without_a_newer_mtime() {
+        let tmpdir = testdir();
+        let (mut watcher, rx) =
+            poll_watcher_channel_with_config(crate::Config::default().with_manual_polling());
+        let older = tmpdir.path().join("older");
+        let same_mtime = tmpdir.path().join("same_mtime");
+        std::fs::write(&older, b"1").expect("write");
+        std::fs::write(&same_mtime, b"1").expect("write");
+        let mtime_of = |path: &std::path::Path| {
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .expect("mtime")
+        };
+        let set_mtime = |path: &std::path::Path, mtime| {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| file.set_modified(mtime))
+                .expect("set mtime");
+        };
+        let same_mtime_before = mtime_of(&same_mtime);
+
+        rx.sleep_until_parent_contains(&older);
+        rx.sleep_until_parent_contains(&same_mtime);
+        watcher.watch_recursively(&tmpdir);
+        watcher.watcher.wait_next_scan().expect("wait next scan");
+
+        // A restore of an older copy: same size, older mtime.
+        std::fs::write(&older, b"2").expect("write");
+        set_mtime(&older, mtime_of(&older) - Duration::from_secs(60));
+        // Two writes within one clock tick: new size, same mtime.
+        std::fs::write(&same_mtime, b"123").expect("write");
+        set_mtime(&same_mtime, same_mtime_before);
+
+        rx.wait_unordered([expected(&older).modify(), expected(&same_mtime).modify()]);
     }
 
     #[test]
