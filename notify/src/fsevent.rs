@@ -30,7 +30,7 @@ use std::hash::RandomState;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -72,7 +72,9 @@ pub struct FsEventWatcher {
     latency: cf::CFTimeInterval,
     flags: fs::FSEventStreamCreateFlags,
     event_handler: Arc<Mutex<dyn EventHandler>>,
-    runloop: Option<(cf::CFRetained<cf::CFRunLoop>, thread::JoinHandle<()>)>,
+    stream: Option<Stream>,
+    /// Streams replaced by a restart, which still report the events they had not delivered.
+    retiring: Vec<Arc<Mutex<Option<Stream>>>>,
     watches: HashMap<PathBuf, bool, FxBuildHasher>,
     max_fsevent_paths: usize,
     ignore_filter: IgnoreFilter,
@@ -124,7 +126,8 @@ impl fmt::Debug for FsEventWatcher {
             .field("latency", &self.latency)
             .field("flags", &self.flags)
             .field("event_handler", &Arc::as_ptr(&self.event_handler))
-            .field("runloop", &self.runloop)
+            .field("stream", &self.stream)
+            .field("retiring", &self.retiring.len())
             .field("watches", &self.watches)
             .field("max_fsevent_paths", &self.max_fsevent_paths)
             .field("ignore_filter", &self.ignore_filter)
@@ -360,6 +363,53 @@ struct StreamContextInfo {
     event_handler: Arc<Mutex<dyn EventHandler>>,
     recursive_info: HashMap<PathBuf, bool, FxBuildHasher>,
     ignore_filter: IgnoreFilter,
+    ids: Arc<EventIdRange>,
+}
+
+/// The event ids a stream reports: above `after`, up to `up_to`. After a restart the old stream
+/// reports the ids up to a cutoff and the new one the ids above it, so no event comes twice.
+#[derive(Debug)]
+struct EventIdRange {
+    after: AtomicU64,
+    up_to: AtomicU64,
+}
+
+impl EventIdRange {
+    /// Special events, such as a changed root, have the id 0, so every stream reports them.
+    fn contains(&self, id: fs::FSEventStreamEventId) -> bool {
+        id == 0
+            || (id > self.after.load(Ordering::Relaxed) && id <= self.up_to.load(Ordering::Relaxed))
+    }
+}
+
+/// How long a stream replaced by a restart keeps reporting. FSEvents delivers an event a few
+/// milliseconds after the change; a stream stopped in between never delivers it.
+const RETIRE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A started stream and the thread that runs its run loop.
+#[derive(Debug)]
+struct Stream {
+    runloop: cf::CFRetained<cf::CFRunLoop>,
+    thread: thread::JoinHandle<()>,
+    ids: Arc<EventIdRange>,
+}
+
+// Safety: Apple documents moving `CFRunLoop`s across threads as safe, and `CFRunLoopStop` may be
+// called from any thread.
+// https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Multithreading/ThreadSafetySummary/ThreadSafetySummary.html
+unsafe impl Send for Stream {}
+
+impl Stream {
+    fn stop(self) {
+        while !self.runloop.is_waiting() {
+            thread::yield_now();
+        }
+
+        self.runloop.stop();
+
+        // Wait for the thread to shut down.
+        self.thread.join().expect("thread to shut down");
+    }
 }
 
 // Free the context when the stream created by `FSEventStreamCreate` is released.
@@ -424,7 +474,8 @@ impl FsEventWatcher {
                 | fs::kFSEventStreamCreateFlagNoDefer
                 | fs::kFSEventStreamCreateFlagWatchRoot,
             event_handler,
-            runloop: None,
+            stream: None,
+            retiring: Vec::new(),
             watches: HashMap::default(),
             max_fsevent_paths,
             ignore_filter,
@@ -445,33 +496,72 @@ impl FsEventWatcher {
         Ok(())
     }
 
-    /// Restarts the stream with the current watches.
+    /// Restarts the stream with the current watches, because a stream cannot change its paths.
     ///
-    /// A restart drops the events in between, so it is only done after the watches have changed.
+    /// A new stream reports only the events after it started. So the new stream starts first,
+    /// and the old one keeps reporting for `RETIRE_DELAY`: the events it had not delivered yet
+    /// (see `EventIdRange`). A restart still starts a stream, so it is only done after the
+    /// watches have changed.
     fn restart(&mut self) -> Result<()> {
-        self.stop();
-        self.run()
+        let Some(old) = self.stream.take() else {
+            return self.run();
+        };
+        if self.run().is_err() {
+            // Two streams can exceed the path budget. Start the new one alone and lose the
+            // events of the old one that are still on their way.
+            old.stop();
+            return self.run();
+        }
+        let Some(new) = &self.stream else {
+            // Nothing is watched anymore.
+            old.stop();
+            return Ok(());
+        };
+        let cutoff = unsafe { fs::FSEventsGetCurrentEventId() };
+        new.ids.after.store(cutoff, Ordering::Relaxed);
+        old.ids.up_to.store(cutoff, Ordering::Relaxed);
+        self.retire(old);
+        Ok(())
+    }
+
+    /// Stops `stream` after `RETIRE_DELAY`, or earlier in `stop`.
+    fn retire(&mut self, stream: Stream) {
+        self.retiring
+            .retain(|retiring| retiring.lock().is_ok_and(|stream| stream.is_some()));
+        let slot = Arc::new(Mutex::new(Some(stream)));
+        self.retiring.push(Arc::clone(&slot));
+        let spawned = thread::Builder::new()
+            .name("notify-rs fsevents retire".to_string())
+            .spawn(move || {
+                thread::sleep(RETIRE_DELAY);
+                let stream = slot.lock().ok().and_then(|mut slot| slot.take());
+                if let Some(stream) = stream {
+                    stream.stop();
+                }
+            });
+        if spawned.is_err() {
+            self.stop_retiring();
+        }
+    }
+
+    fn stop_retiring(&mut self) {
+        for slot in self.retiring.drain(..) {
+            let stream = slot.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(stream) = stream {
+                stream.stop();
+            }
+        }
     }
 
     #[inline]
     fn is_running(&self) -> bool {
-        self.runloop.is_some()
+        self.stream.is_some()
     }
 
     fn stop(&mut self) {
-        if !self.is_running() {
-            return;
-        }
-
-        if let Some((runloop, thread_handle)) = self.runloop.take() {
-            while !runloop.is_waiting() {
-                thread::yield_now();
-            }
-
-            runloop.stop();
-
-            // Wait for the thread to shut down.
-            thread_handle.join().expect("thread to shut down");
+        self.stop_retiring();
+        if let Some(stream) = self.stream.take() {
+            stream.stop();
         }
     }
 
@@ -585,10 +675,16 @@ impl FsEventWatcher {
         // to the rest of the system. This will be owned by the stream, and will be freed when the
         // stream is closed. This means we will leak the context if we panic before reaching
         // `FSEventStreamRelease`.
+        // A restart raises `after` once the stream runs (see `restart`).
+        let ids = Arc::new(EventIdRange {
+            after: AtomicU64::new(unsafe { fs::FSEventsGetCurrentEventId() }),
+            up_to: AtomicU64::new(u64::MAX),
+        });
         let context = Box::into_raw(Box::new(StreamContextInfo {
             event_handler: Arc::clone(&self.event_handler),
             recursive_info: self.watches.clone(),
             ignore_filter: self.ignore_filter.clone(),
+            ids: Arc::clone(&ids),
         }));
 
         let mut stream_context = fs::FSEventStreamContext {
@@ -680,7 +776,11 @@ impl FsEventWatcher {
             })?;
         // block until runloop has been sent
         let runloop_wrapper = rl_rx.recv().unwrap()?;
-        self.runloop = Some((runloop_wrapper.0, thread_handle));
+        self.stream = Some(Stream {
+            runloop: runloop_wrapper.0,
+            thread: thread_handle,
+            ids,
+        });
 
         Ok(())
     }
@@ -733,14 +833,20 @@ unsafe fn callback_impl(
     num_events: libc::size_t,                          // size_t numEvents
     event_paths: NonNull<libc::c_void>,                // void *eventPaths
     event_flags: NonNull<fs::FSEventStreamEventFlags>, // const FSEventStreamEventFlags eventFlags[]
-    _event_ids: NonNull<fs::FSEventStreamEventId>,     // const FSEventStreamEventId eventIds[]
+    event_ids: NonNull<fs::FSEventStreamEventId>,      // const FSEventStreamEventId eventIds[]
 ) {
     let event_paths = event_paths.as_ptr() as *const *const libc::c_char;
     let info = info as *const StreamContextInfo;
     let event_handler_mutex = unsafe { &(*info).event_handler };
+    let ids = unsafe { &(*info).ids };
     let mut event_handler_guard = None;
 
     for p in 0..num_events {
+        // The other stream of a restart reports this event.
+        if !ids.contains(unsafe { *event_ids.as_ptr().add(p) }) {
+            continue;
+        }
+
         // Paths are not guaranteed to be valid UTF-8 (e.g. NFS); keep them as raw bytes.
         let path = unsafe { CStr::from_ptr(*event_paths.add(p)) };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
@@ -880,12 +986,95 @@ mod tests {
         ignoring_channel()
     }
 
+    /// Adding a watch restarts the stream. Events that FSEvents had not delivered to the old
+    /// stream yet must still arrive.
+    #[test]
+    fn a_restart_keeps_the_events_not_delivered_yet() {
+        let tmpdir = testdir();
+        let watched = tmpdir.path().join("watched");
+        std::fs::create_dir(&watched).expect("create dir");
+        let (mut watcher, mut rx) = watcher();
+        watcher.watch_recursively(&watched);
+
+        let mut lost = Vec::new();
+        for i in 0..30 {
+            let added = tmpdir.path().join(format!("added{i}"));
+            std::fs::create_dir(&added).expect("create dir");
+            let file = watched.join(format!("file{i}"));
+            std::fs::write(&file, b"123").expect("write");
+            // Restart while FSEvents delivers the write, which takes a few milliseconds.
+            thread::sleep(Duration::from_micros(500 * (i % 20)));
+            watcher.watch_recursively(&added);
+            if !rx.iter().any(|event| event.paths.contains(&file)) {
+                lost.push(file);
+            }
+        }
+        assert!(lost.is_empty(), "no event for {lost:?}");
+    }
+
+    /// The old and the new stream of a restart both watch the same paths, but each event is
+    /// reported once.
+    #[test]
+    fn a_restart_reports_each_event_once() {
+        let tmpdir = testdir();
+        let watched = tmpdir.path().join("watched");
+        std::fs::create_dir(&watched).expect("create dir");
+        let (mut watcher, mut rx) = watcher();
+        watcher.watch_recursively(&watched);
+
+        for i in 0..5 {
+            let added = tmpdir.path().join(format!("added{i}"));
+            std::fs::create_dir(&added).expect("create dir");
+            let before = watched.join(format!("before{i}"));
+            let after = watched.join(format!("after{i}"));
+            std::fs::write(&before, b"1").expect("write");
+            thread::sleep(Duration::from_millis(2));
+            watcher.watch_recursively(&added);
+            std::fs::write(&after, b"1").expect("write");
+            let events = rx.iter().collect::<Vec<_>>();
+            for file in [&before, &after] {
+                let kinds = events
+                    .iter()
+                    .filter(|event| event.paths.contains(file))
+                    .map(|event| event.kind)
+                    .collect::<Vec<_>>();
+                assert!(!kinds.is_empty(), "no event for {file:?}");
+                let mut unique = kinds.clone();
+                unique.dedup();
+                assert_eq!(kinds, unique, "an event for {file:?} came twice");
+            }
+        }
+    }
+
+    /// A restart does not delay the events after it.
+    #[test]
+    fn events_after_a_restart_are_not_delayed() {
+        let tmpdir = testdir();
+        let watched = tmpdir.path().join("watched");
+        std::fs::create_dir(&watched).expect("create dir");
+        let (mut watcher, mut rx) = watcher();
+        watcher.watch_recursively(&watched);
+
+        for i in 0..5 {
+            let added = tmpdir.path().join(format!("added{i}"));
+            std::fs::create_dir(&added).expect("create dir");
+            for _ in rx.iter() {}
+            watcher.watch_recursively(&added);
+            let file = watched.join(format!("file{i}"));
+            let start = std::time::Instant::now();
+            std::fs::write(&file, b"1").expect("write");
+            assert!(rx.iter().any(|event| event.paths.contains(&file)));
+            let waited = start.elapsed();
+            assert!(waited < Duration::from_millis(200), "waited {waited:?}");
+        }
+    }
+
     #[test]
     fn ignored_path_does_not_restart_the_stream() {
         // every stream runs on a new thread
         fn stream_thread(watcher: &TestWatcher<FsEventWatcher>) -> Option<thread::ThreadId> {
-            let (_, thread) = watcher.watcher.runloop.as_ref()?;
-            Some(thread.thread().id())
+            let stream = watcher.watcher.stream.as_ref()?;
+            Some(stream.thread.thread().id())
         }
 
         let tmpdir = testdir();
@@ -965,6 +1154,10 @@ mod tests {
             event_handler,
             recursive_info,
             ignore_filter: IgnoreFilter::default(),
+            ids: Arc::new(EventIdRange {
+                after: AtomicU64::new(0),
+                up_to: AtomicU64::new(u64::MAX),
+            }),
         });
         let context_ptr = Box::into_raw(context) as *mut libc::c_void;
 
@@ -1023,6 +1216,10 @@ mod tests {
             event_handler,
             recursive_info,
             ignore_filter: IgnoreFilter::default(),
+            ids: Arc::new(EventIdRange {
+                after: AtomicU64::new(0),
+                up_to: AtomicU64::new(u64::MAX),
+            }),
         });
         let context_ptr = Box::into_raw(context) as *mut libc::c_void;
 
