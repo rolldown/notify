@@ -424,6 +424,19 @@ impl<T: Watcher, C: FileIdCache> Debouncer<T, C> {
         Ok(())
     }
 
+    /// Register new watch roots in one batch and initialize their debouncer state.
+    ///
+    /// See [`Watcher::watch_multiple`] for how failed registrations are handled.
+    pub fn watch_multiple(&mut self, paths: &[&Path], watch_mode: WatchMode) -> notify::Result<()> {
+        self.watcher.watch_multiple(paths, watch_mode)?;
+        for &path in paths {
+            if !self.ignore_filter.is_path_ignored(path) {
+                self.add_root(path, watch_mode);
+            }
+        }
+        Ok(())
+    }
+
     pub fn unwatch(&mut self, path: impl AsRef<Path>) -> notify::Result<()> {
         self.watcher.unwatch(path.as_ref())?;
         self.remove_root(path);
@@ -611,8 +624,8 @@ mod tests {
         assert!(ignore_filter.is_ignored(Path::new("path"), notify::EntryKind::Unknown));
     }
 
-    #[test]
-    fn ignored_path_is_not_a_root() {
+    #[rstest]
+    fn ignored_path_is_not_a_root(#[values(false, true)] batch: bool) {
         // a cache that does not use the ignore filter
         struct Cache(Arc<Mutex<Vec<PathBuf>>>);
 
@@ -644,8 +657,13 @@ mod tests {
 
         let ignored = Path::new("/project/node_modules/pkg");
         let src = Path::new("/project/src");
-        debouncer.watch(ignored, WatchMode::recursive()).unwrap();
-        debouncer.watch(src, WatchMode::recursive()).unwrap();
+        let mode = WatchMode::recursive();
+        if batch {
+            debouncer.watch_multiple(&[ignored, src], mode).unwrap();
+        } else {
+            debouncer.watch(ignored, mode).unwrap();
+            debouncer.watch(src, mode).unwrap();
+        }
 
         assert_eq!(*added.lock().unwrap(), [src]);
         assert_eq!(

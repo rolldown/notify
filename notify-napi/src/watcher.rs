@@ -58,6 +58,17 @@ impl Backend {
         }
     }
 
+    fn watch_multiple(&mut self, paths: &[&Path]) -> notify::Result<()> {
+        match self {
+            Self::Recommended(watcher) => watcher.watch_multiple(paths, WatchMode::recursive()),
+            Self::Poll(watcher) => watcher.watch_multiple(paths, WatchMode::recursive()),
+            Self::DebouncedRecommended(watcher) => {
+                watcher.watch_multiple(paths, WatchMode::recursive())
+            }
+            Self::DebouncedPoll(watcher) => watcher.watch_multiple(paths, WatchMode::recursive()),
+        }
+    }
+
     fn unwatch(&mut self, path: &Path) -> notify::Result<()> {
         match self {
             Self::Recommended(watcher) => watcher.unwatch(path),
@@ -224,21 +235,49 @@ impl Watcher {
         let backend = backend
             .as_mut()
             .ok_or_else(|| Error::new(Status::GenericFailure, "watcher is closed"))?;
-        for path in paths {
-            let path = self.normalize_path(&path)?;
-            let mut state = self.lock_state()?;
-            if !state.roots.keys().any(|root| path.starts_with(root)) {
-                // Registration can wait for a backend thread that reads the watch state.
-                drop(state);
-                backend.watch(&path).map_err(|error| notify_error(&error))?;
-                state = self.lock_state()?;
-                state.roots.insert(path.clone(), path.is_dir());
+        if paths.len() <= 1 {
+            for path in paths {
+                self.add_path(backend, &self.normalize_path(&path)?)?;
             }
-            state
-                .excluded
-                .retain(|excluded| !path.starts_with(excluded));
+            return Ok(());
         }
-        Ok(())
+
+        let mut normalized = Vec::with_capacity(paths.len());
+        let normalization = paths.iter().try_for_each(|path| {
+            normalized.push(self.normalize_path(path)?);
+            Ok(())
+        });
+        let roots = {
+            let state = self.lock_state()?;
+            let mut pending = HashSet::new();
+            normalized
+                .iter()
+                .map(PathBuf::as_path)
+                .filter(|path| {
+                    !path.ancestors().any(|ancestor| {
+                        state.roots.contains_key(ancestor) || pending.contains(ancestor)
+                    }) && pending.insert(*path)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // Commit without holding the state lock, since backend callbacks read it.
+        // Retry a failed batch in input order to retain any successful prefix.
+        if !roots.is_empty() && backend.watch_multiple(&roots).is_err() {
+            for path in &normalized {
+                self.add_path(backend, path)?;
+            }
+            return normalization;
+        }
+
+        let mut state = self.lock_state()?;
+        for path in roots {
+            state.roots.insert(path.to_owned(), path.is_dir());
+        }
+        state
+            .excluded
+            .retain(|excluded| !normalized.iter().any(|path| path.starts_with(excluded)));
+        normalization
     }
 
     #[napi]
@@ -338,6 +377,21 @@ impl Watcher {
 }
 
 impl Watcher {
+    fn add_path(&self, backend: &mut Backend, path: &Path) -> Result<()> {
+        let mut state = self.lock_state()?;
+        if !path.ancestors().any(|root| state.roots.contains_key(root)) {
+            // Registration can wait for a backend thread that reads the watch state.
+            drop(state);
+            backend.watch(path).map_err(|error| notify_error(&error))?;
+            state = self.lock_state()?;
+            state.roots.insert(path.to_owned(), path.is_dir());
+        }
+        state
+            .excluded
+            .retain(|excluded| !path.starts_with(excluded));
+        Ok(())
+    }
+
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, WatchState>> {
         self.state
             .lock()
