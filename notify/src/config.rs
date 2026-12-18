@@ -217,10 +217,9 @@ impl Config {
 
     /// For the [`FsEventWatcher`](crate::FsEventWatcher) backend.
     ///
-    /// Maximum number of paths to pass to FSEvents. When the number of
-    /// watched paths exceeds this limit, the watcher automatically watches
-    /// parent directories instead of individual paths to reduce file
-    /// descriptor usage.
+    /// Maximum number of paths to pass to FSEvents before consolidating
+    /// watches to reduce file descriptor usage. When consolidation is enabled,
+    /// tracked files can share a watch on their parent directory.
     ///
     /// The default is [`DEFAULT_MAX_FSEVENT_PATHS`]. Set to `0` to disable
     /// consolidation.

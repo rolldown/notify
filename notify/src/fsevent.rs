@@ -26,17 +26,16 @@ use rustc_hash::FxBuildHasher;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, OsStr};
 use std::fmt;
-use std::hash::RandomState;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 bitflags::bitflags! {
   #[repr(C)]
-  #[derive(Debug)]
+  #[derive(Clone, Debug)]
   struct StreamFlags: u32 {
     const NONE = fs::kFSEventStreamEventFlagNone;
     const MUST_SCAN_SUBDIRS = fs::kFSEventStreamEventFlagMustScanSubDirs;
@@ -65,15 +64,24 @@ bitflags::bitflags! {
   }
 }
 
+#[derive(Debug)]
+struct Watch {
+    recursive: bool,
+    stream_path: PathBuf,
+}
+
+type Watches = Arc<RwLock<HashMap<PathBuf, Watch, FxBuildHasher>>>;
+
 /// FSEvents-based `Watcher` implementation
 pub struct FsEventWatcher {
     paths: cf::CFRetained<cf::CFMutableArray<cf::CFString>>,
+    stream_paths: HashSet<PathBuf, FxBuildHasher>,
     since_when: fs::FSEventStreamEventId,
     latency: cf::CFTimeInterval,
     flags: fs::FSEventStreamCreateFlags,
     event_handler: Arc<Mutex<dyn EventHandler>>,
     runloop: Option<(cf::CFRetained<cf::CFRunLoop>, thread::JoinHandle<()>)>,
-    watches: HashMap<PathBuf, bool, FxBuildHasher>,
+    watches: Watches,
     max_fsevent_paths: usize,
     ignore_filter: IgnoreFilter,
 }
@@ -120,6 +128,7 @@ impl fmt::Debug for FsEventWatcher {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         f.debug_struct("FsEventWatcher")
             .field("paths", &self.paths)
+            .field("stream_paths", &self.stream_paths)
             .field("since_when", &self.since_when)
             .field("latency", &self.latency)
             .field("flags", &self.flags)
@@ -132,11 +141,11 @@ impl fmt::Debug for FsEventWatcher {
     }
 }
 
-// CFMutableArrayRef is a type alias to *mut libc::c_void, so FsEventWatcher is not Send/Sync
-// automatically. It's Send because the pointer is not used in other threads.
+// CFRunLoop references may be passed between threads. Only the watcher uses the
+// path array, and only when starting a stream.
 unsafe impl Send for FsEventWatcher {}
 
-// It's Sync because all methods that change the mutable state use `&mut self`.
+// Stream state can only be changed through `&mut self` and the shared watch map is locked.
 unsafe impl Sync for FsEventWatcher {}
 
 #[expect(clippy::too_many_lines)]
@@ -358,52 +367,68 @@ fn translate_flags_with(
 
 struct StreamContextInfo {
     event_handler: Arc<Mutex<dyn EventHandler>>,
-    recursive_info: HashMap<PathBuf, bool, FxBuildHasher>,
+    watches: Watches,
     ignore_filter: IgnoreFilter,
 }
 
 impl StreamContextInfo {
-    fn emit_events(&self, path: &Path, flag: &StreamFlags, mut emit: impl FnMut(&Path, Event)) {
-        let mut handle_event = false;
-        for (watch_path, r) in &self.recursive_info {
-            if path.starts_with(watch_path) {
-                if *r || &path == watch_path {
-                    handle_event = true;
-                    break;
-                } else if let Some(parent_path) = path.parent()
-                    && parent_path == watch_path
-                {
-                    handle_event = true;
-                    break;
-                }
+    fn emit_events(&self, path: &Path, flags: &StreamFlags, mut emit: impl FnMut(&Path, Event)) {
+        // A stream watching a parent reports root changes and dropped events for that
+        // directory. Forward those notifications to the files that use its coverage.
+        let inherited = flags.clone().intersection(
+            StreamFlags::ROOT_CHANGED
+                | StreamFlags::MUST_SCAN_SUBDIRS
+                | StreamFlags::USER_DROPPED
+                | StreamFlags::KERNEL_DROPPED
+                | StreamFlags::HISTORY_DONE
+                | StreamFlags::OWN_EVENT,
+        );
+        let (watched, files) = {
+            let watches = self.watches.read().unwrap();
+            let watched = path.ancestors().enumerate().any(|(depth, ancestor)| {
+                watches
+                    .get(ancestor)
+                    .is_some_and(|watch| depth <= 1 || watch.recursive)
+            });
+            let files = if inherited
+                .intersects(StreamFlags::ROOT_CHANGED | StreamFlags::MUST_SCAN_SUBDIRS)
+            {
+                watches
+                    .iter()
+                    .filter(|(file, watch)| {
+                        *file != &watch.stream_path && watch.stream_path.starts_with(path)
+                    })
+                    .map(|(file, _)| file.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (watched, files)
+        };
+
+        // Release the watch lock before reading the filesystem or calling user code.
+        for file in files {
+            if !self.ignore_filter.is_ignored(&file, EntryKind::File) {
+                let exists = inherited.contains(StreamFlags::ROOT_CHANGED) && file.exists();
+                translate_flags_with(&inherited, true, exists, |event| emit(&file, event));
             }
         }
 
-        if !handle_event {
+        if !watched || translated_event_count(flags, true) == 0 {
             return;
         }
-
-        // FSEvents cannot skip ignored paths, so drop their events here
-        let kind = if flag.contains(StreamFlags::IS_DIR) {
+        let kind = if flags.contains(StreamFlags::IS_DIR) {
             EntryKind::Dir
-        } else if flag.intersects(StreamFlags::IS_FILE | StreamFlags::IS_SYMLINK) {
+        } else if flags.intersects(StreamFlags::IS_FILE | StreamFlags::IS_SYMLINK) {
             EntryKind::File
         } else {
             EntryKind::Unknown
         };
-        if self.ignore_filter.is_ignored(path, kind) {
-            return;
+        if !self.ignore_filter.is_ignored(path, kind) {
+            tracing::trace!(?path, ?flags, "FSEvent event received");
+            let exists = flags.contains(StreamFlags::ROOT_CHANGED) && path.exists();
+            translate_flags_with(flags, true, exists, |event| emit(path, event));
         }
-
-        tracing::trace!(?path, ?flag, "FSEvent event received");
-
-        let translated_count = translated_event_count(flag, true);
-        if translated_count == 0 {
-            return;
-        }
-
-        let root_path_exists = flag.contains(StreamFlags::ROOT_CHANGED) && path.exists();
-        translate_flags_with(flag, true, root_path_exists, |event| emit(path, event));
     }
 }
 
@@ -422,34 +447,33 @@ extern "C-unwind" fn release_context(info: *const libc::c_void) {
 
 struct FsEventPathsMut<'a> {
     watcher: &'a mut FsEventWatcher,
-    /// Whether a watch was added or removed, so the stream has to restart
-    changed: bool,
+    stream_paths_changed: bool,
 }
 impl<'a> FsEventPathsMut<'a> {
     fn new(watcher: &'a mut FsEventWatcher) -> Self {
         Self {
             watcher,
-            changed: false,
+            stream_paths_changed: false,
         }
     }
 }
 impl PathsMut for FsEventPathsMut<'_> {
     #[tracing::instrument(level = "debug", skip(self))]
     fn add(&mut self, path: &Path, watch_mode: WatchMode) -> Result<()> {
-        self.changed |= self.watcher.append_path(path, watch_mode)?;
+        self.stream_paths_changed |= self.watcher.append_path(path, watch_mode)?;
         Ok(())
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
     fn remove(&mut self, path: &Path) -> Result<()> {
-        self.changed |= self.watcher.remove_path(path)?;
+        self.stream_paths_changed |= self.watcher.remove_path(path)?;
         Ok(())
     }
 
     #[tracing::instrument(level = "debug", skip(self))]
     fn commit(self: Box<Self>) -> Result<()> {
-        if self.changed {
-            self.watcher.restart()?;
+        if self.stream_paths_changed {
+            self.watcher.sync_stream()?;
         }
         Ok(())
     }
@@ -463,6 +487,7 @@ impl FsEventWatcher {
     ) -> Self {
         FsEventWatcher {
             paths: cf::CFMutableArray::empty(),
+            stream_paths: HashSet::default(),
             since_when: fs::kFSEventStreamEventIdSinceNow,
             latency: 0.0,
             flags: fs::kFSEventStreamCreateFlagFileEvents
@@ -470,7 +495,7 @@ impl FsEventWatcher {
                 | fs::kFSEventStreamCreateFlagWatchRoot,
             event_handler,
             runloop: None,
-            watches: HashMap::default(),
+            watches: Arc::default(),
             max_fsevent_paths,
             ignore_filter,
         }
@@ -478,24 +503,41 @@ impl FsEventWatcher {
 
     fn watch_inner(&mut self, path: &Path, watch_mode: WatchMode) -> Result<()> {
         if self.append_path(path, watch_mode)? {
-            self.restart()?;
+            self.sync_stream()?;
         }
         Ok(())
     }
 
     fn unwatch_inner(&mut self, path: &Path) -> Result<()> {
         if self.remove_path(path)? {
-            self.restart()?;
+            self.sync_stream()?;
         }
         Ok(())
     }
 
-    /// Restarts the stream with the current watches.
-    ///
-    /// A restart drops the events in between, so it is only done after the watches have changed.
-    fn restart(&mut self) -> Result<()> {
+    /// Restart only when the stream's coverage changes, since restarts can drop events.
+    fn sync_stream(&mut self) -> Result<()> {
+        let paths = {
+            let mut trie = ConsolidatingPathTrie::new(true, self.max_fsevent_paths);
+            for watch in self.watches.read().unwrap().values() {
+                trie.insert(&watch.stream_path);
+            }
+            trie.values()
+        };
+        if paths.len() == self.stream_paths.len()
+            && paths.iter().all(|path| self.stream_paths.contains(path))
+        {
+            return Ok(());
+        }
+
         self.stop();
-        self.run()
+        self.stream_paths.clear();
+        self.paths = cf::CFMutableArray::empty();
+        if !paths.is_empty() {
+            self.run(&paths)?;
+            self.stream_paths.extend(paths);
+        }
+        Ok(())
     }
 
     #[inline]
@@ -521,13 +563,14 @@ impl FsEventWatcher {
     }
 
     /// Returns whether a watch was removed, which is not the case for an ignored path.
-    fn remove_path(&mut self, path: &Path) -> Result<bool> {
+    fn remove_path(&self, path: &Path) -> Result<bool> {
         let p = if let Ok(canonicalized_path) = path.canonicalize() {
             canonicalized_path
         } else {
             path.to_owned()
         };
-        match self.watches.remove(&p) {
+        let removed = self.watches.write().unwrap().remove(&p);
+        match removed {
             Some(_) => Ok(true),
             // an ignored path is never watched, so unwatching it is not an error
             None if self.ignore_filter.is_path_ignored(&p) => Ok(false),
@@ -536,8 +579,8 @@ impl FsEventWatcher {
     }
 
     // https://github.com/thibaudgg/rb-fsevent/blob/master/ext/fsevent_watch/main.c
-    /// Returns whether a watch was added, which is not the case for an ignored path.
-    fn append_path(&mut self, path: &Path, watch_mode: WatchMode) -> Result<bool> {
+    /// Returns whether the native stream paths need to be reconciled.
+    fn append_path(&self, path: &Path, watch_mode: WatchMode) -> Result<bool> {
         let canonical_path = path
             .to_path_buf()
             .canonicalize()
@@ -548,69 +591,40 @@ impl FsEventWatcher {
             return Ok(false);
         }
 
-        if (!path.exists() && watch_mode.target_mode != TargetMode::TrackPath)
+        if (watch_mode.target_mode != TargetMode::TrackPath && !path.exists())
             || path == Path::new("")
         {
             return Err(Error::path_not_found().add_path(path.into()));
         }
 
-        self.watches
-            .insert(canonical_path, watch_mode.recursive_mode.is_recursive());
-        Ok(true)
-    }
-
-    fn update_paths_based_on_watches(&mut self) {
-        let paths_to_watch = {
-            let mut trie = ConsolidatingPathTrie::new(true, self.max_fsevent_paths);
-            for path in self.watches.keys() {
-                trie.insert(path.clone());
-            }
-            trie.values()
+        let stream_path = if self.max_fsevent_paths != 0
+            && watch_mode.target_mode == TargetMode::TrackPath
+            && canonical_path.is_file()
+        {
+            canonical_path.parent().unwrap_or(&canonical_path)
+        } else {
+            &canonical_path
         };
-        tracing::debug!("Watching the following paths: {paths_to_watch:?}");
-        let paths_to_watch_set = paths_to_watch
-            .iter()
-            .map(|p| p.to_string_lossy().to_lowercase())
-            .collect::<HashSet<_>>();
-        let mut already_included_paths =
-            HashSet::<String, RandomState>::with_capacity(self.paths.len());
-
-        // remove no longer watched paths
-        let mut to_remove = Vec::new();
-        for (idx, item) in self.paths.iter().enumerate() {
-            if paths_to_watch_set.contains(&item.to_string()) {
-                already_included_paths.insert(item.to_string());
-            } else {
-                to_remove.push(cf::CFIndex::try_from(idx).unwrap());
-            }
-        }
-        for idx in to_remove.iter().rev() {
-            // SAFETY: `the_array` is not `None` and the generic is correct, `idx` is in-bounds
-            unsafe {
-                cf::CFMutableArray::remove_value_at_index(Some(self.paths.as_opaque()), *idx);
-            };
-        }
-
-        // add new paths
-        for path in paths_to_watch {
-            if !already_included_paths.contains(&path.to_string_lossy().to_lowercase()) {
-                self.paths
-                    .append(&cf::CFString::from_str(&path.to_string_lossy()));
-            }
-        }
+        let covered = stream_path
+            .ancestors()
+            .any(|ancestor| self.stream_paths.contains(ancestor));
+        let watch = Watch {
+            recursive: watch_mode.recursive_mode.is_recursive(),
+            stream_path: stream_path.to_owned(),
+        };
+        let mut watches = self.watches.write().unwrap();
+        let stream_path_changed = watches
+            .get(&canonical_path)
+            .is_some_and(|previous| previous.stream_path != watch.stream_path);
+        watches.insert(canonical_path, watch);
+        Ok(!covered || stream_path_changed)
     }
 
-    fn run(&mut self) -> Result<()> {
-        if self.watches.is_empty() {
-            return Ok(());
-        }
-
-        self.update_paths_based_on_watches();
-
+    fn run(&mut self, stream_paths: &[PathBuf]) -> Result<()> {
         // Over roughly RLIMIT_NOFILE/10 paths across all live streams, FSEvents
         // closes fd 0, which this process owns. The corruption then surfaces as
         // EBADF on unrelated files.
-        let path_count = self.paths.iter().count();
+        let path_count = stream_paths.len();
         let budget = fsevents_path_budget().unwrap_or(usize::MAX);
         let path_reservation =
             match FseventsPathReservation::acquire(&ACTIVE_FSEVENTS_PATHS, path_count, budget) {
@@ -632,7 +646,7 @@ impl FsEventWatcher {
         // `FSEventStreamRelease`.
         let context = Box::into_raw(Box::new(StreamContextInfo {
             event_handler: Arc::clone(&self.event_handler),
-            recursive_info: self.watches.clone(),
+            watches: Arc::clone(&self.watches),
             ignore_filter: self.ignore_filter.clone(),
         }));
 
@@ -644,6 +658,11 @@ impl FsEventWatcher {
             copyDescription: None,
         };
 
+        tracing::debug!(?stream_paths, "Starting FSEvents stream");
+        for path in stream_paths {
+            self.paths
+                .append(&cf::CFString::from_str(&path.to_string_lossy()));
+        }
         let stream = unsafe {
             fs::FSEventStreamCreate(
                 cf::kCFAllocatorDefault,
@@ -914,7 +933,50 @@ mod tests {
         assert_eq!(stream_thread(&watcher), stream);
 
         watcher.watch_recursively(&src);
-        assert_ne!(stream_thread(&watcher), stream);
+        assert_eq!(stream_thread(&watcher), stream);
+    }
+
+    #[test]
+    fn file_watches_reuse_directory_stream() {
+        let tmpdir = testdir();
+        let root = tmpdir.path();
+        let first = root.join("first");
+        let second = root.join("second");
+        let unwatched = root.join("unwatched");
+        for path in [&first, &second, &unwatched] {
+            std::fs::write(path, "before").expect("create file");
+        }
+
+        let (mut watcher, mut rx) = watcher();
+        watcher.watch_recursively(&first);
+        let stream = stream_thread(&watcher);
+        assert!(stream.is_some());
+        assert_eq!(watcher.watcher.stream_paths.len(), 1);
+        assert!(watcher.watcher.stream_paths.contains(root));
+
+        watcher.watch_recursively(&second);
+        assert_eq!(stream_thread(&watcher), stream);
+        std::fs::write(&unwatched, "ignored").expect("write unwatched file");
+        std::fs::write(&second, "after").expect("write newly watched file");
+        let events: Vec<_> = rx.iter().collect();
+        assert!(events.iter().any(|event| event.paths.contains(&second)));
+        assert!(events.iter().all(|event| !event.paths.contains(&unwatched)));
+
+        let mut paths = watcher.watcher.paths_mut();
+        paths.remove(&second).expect("remove");
+        paths.add(&unwatched, WatchMode::recursive()).expect("add");
+        paths.commit().expect("commit");
+        assert_eq!(stream_thread(&watcher), stream);
+        std::fs::write(&second, "ignored").expect("write removed file");
+        std::fs::write(&unwatched, "now watched").expect("write newly watched file");
+        let events: Vec<_> = rx.iter().collect();
+        assert!(events.iter().any(|event| event.paths.contains(&unwatched)));
+        assert!(events.iter().all(|event| !event.paths.contains(&second)));
+
+        watcher.watcher.unwatch(&first).expect("unwatch first");
+        assert_eq!(stream_thread(&watcher), stream);
+        watcher.watcher.unwatch(&unwatched).expect("unwatch last");
+        assert!(stream_thread(&watcher).is_none());
     }
 
     #[expect(clippy::print_stdout)]
@@ -954,6 +1016,21 @@ mod tests {
         check_send::<StreamContextInfo>();
     }
 
+    fn context_watching_tmp(event_handler: Arc<Mutex<dyn EventHandler>>) -> StreamContextInfo {
+        let root = PathBuf::from("/tmp");
+        StreamContextInfo {
+            event_handler,
+            watches: Arc::new(RwLock::new(HashMap::from_iter([(
+                root.clone(),
+                Watch {
+                    recursive: true,
+                    stream_path: root,
+                },
+            )]))),
+            ignore_filter: IgnoreFilter::default(),
+        }
+    }
+
     #[test]
     fn callback_impl_handles_non_utf8_paths_without_panicking() {
         use std::ffi::CString;
@@ -963,14 +1040,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<crate::Result<Event>>();
         let event_handler: Arc<Mutex<dyn EventHandler>> = Arc::new(Mutex::new(tx));
 
-        let mut recursive_info = HashMap::default();
-        recursive_info.insert(PathBuf::from("/tmp"), true);
-
-        let context = Box::new(StreamContextInfo {
-            event_handler,
-            recursive_info,
-            ignore_filter: IgnoreFilter::default(),
-        });
+        let context = Box::new(context_watching_tmp(event_handler));
         let context_ptr = Box::into_raw(context) as *mut libc::c_void;
 
         let bytes = b"/tmp/\xff";
@@ -1021,14 +1091,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<crate::Result<Event>>();
         let event_handler: Arc<Mutex<dyn EventHandler>> = Arc::new(Mutex::new(tx));
 
-        let mut recursive_info = HashMap::default();
-        recursive_info.insert(PathBuf::from("/tmp"), true);
-
-        let context = Box::new(StreamContextInfo {
-            event_handler,
-            recursive_info,
-            ignore_filter: IgnoreFilter::default(),
-        });
+        let context = Box::new(context_watching_tmp(event_handler));
         let context_ptr = Box::into_raw(context) as *mut libc::c_void;
 
         let c_path = CString::new("/tmp/file").expect("cstring");
@@ -1572,6 +1635,22 @@ mod tests {
         let new_parent = tmpdir.path().join("renamed_parent");
         std::fs::rename(&parent, &new_parent).expect("rename");
 
+        rx.wait_unordered([expected(&child).remove_any()]);
+    }
+
+    #[test]
+    fn rename_parent_of_watched_file() {
+        let tmpdir = testdir();
+        let (mut watcher, rx) = watcher();
+
+        let parent = tmpdir.path().join("parent");
+        let child = parent.join("file");
+        std::fs::create_dir(&parent).expect("create dir");
+        std::fs::write(&child, "before").expect("create file");
+        watcher.watch_recursively(&child);
+        assert!(watcher.watcher.stream_paths.contains(&parent));
+
+        std::fs::rename(&parent, tmpdir.path().join("renamed")).expect("rename parent");
         rx.wait_unordered([expected(&child).remove_any()]);
     }
 
