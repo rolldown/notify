@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from '
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import { test } from 'vitest'
+import { expect, test } from 'vitest'
 import { Watcher } from '@rolldown/notify'
 
 test('watcher reports the final state of rapid writes', async () => {
@@ -23,6 +23,7 @@ test('watcher reports the final state of rapid writes', async () => {
   })
   try {
     watcher.add(file)
+    await expect.poll(() => watcher.isWatched(file)).toBe(true)
     await delay(100)
     for (let round = 0; round < 10; round += 1) {
       const nextEventFor = (value: string) => {

@@ -5,14 +5,14 @@ import picomatch from 'picomatch'
 import globParent from './glob/glob-parent.js'
 import isGlob from './glob/is-glob.js'
 import {
-  createWatcherApi,
+  createWatchers,
+  registerPaths,
   type NotifyBindings,
-  type Watcher,
   type Ignored,
   type WatcherEvent,
   type WatchMatcher,
   type WatcherOptions as BaseWatcherOptions,
-} from './factory.js'
+} from './watcher-factory.js'
 
 export type WatchEventName = 'add' | 'addDir' | 'change' | 'unlink' | 'unlinkDir'
 export type { Ignored, WatchMatcher }
@@ -101,19 +101,20 @@ export interface ChokidarApi {
 
 /** Create the Chokidar-compatible API using an addon's native bindings. */
 export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
-  const { Watcher } = /* #__PURE__ */ createWatcherApi(binding)
+  const { Watcher } = /* #__PURE__ */ createWatchers(binding)
 
   class FSWatcher extends EventEmitter {
     readonly options: WatcherOptions
     closed = false
     private readonly cwd: string
-    private readonly watcher: Watcher
+    private readonly watcher: InstanceType<typeof Watcher>
     private readonly paths = new Map<string, WatchPath>()
     private readonly excluded = new Map<string, WatchPath>()
     private readonly roots = new Set<string>()
-    private readonly candidateRoots = new Set<string>()
-    private readonly candidateAncestors = new Set<string>()
-    private rootsSynchronized = true
+    private pendingRoots = new Set<string>()
+    private needsSync = false
+    private syncScheduled = false
+    private readyEmitted = false
 
     constructor(options: WatcherOptions = {}) {
       super()
@@ -132,9 +133,7 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
         cwd: this.cwd,
       })
 
-      setImmediate(() => {
-        if (!this.closed) this.emit('ready')
-      })
+      this.scheduleSync()
     }
 
     add(paths: string | ReadonlyArray<string>): this {
@@ -143,34 +142,12 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
         const negative = path.startsWith('!')
         return { negative, spec: this.watchPath(negative ? path.slice(1) : path) }
       })
-      const single = specs.length === 1 ? specs[0] : undefined
-      if (!(single && !single.negative && this.tryAddPath(single.spec))) {
-        const previous = new Map<string, WatchPath | undefined>()
-        for (const { negative, spec } of specs) {
-          if (negative) continue
-          if (!previous.has(spec.key)) previous.set(spec.key, this.paths.get(spec.key))
-          this.paths.set(spec.key, spec)
-        }
-        try {
-          this.syncRoots()
-        } catch (error) {
-          for (const [key, spec] of previous) {
-            if (spec) this.paths.set(key, spec)
-            else this.paths.delete(key)
-          }
-          try {
-            this.syncRoots()
-          } catch (restoreError) {
-            throw new AggregateError([error, restoreError], 'Could not restore previous watch roots')
-          }
-          throw error
-        }
-      }
       for (const { negative, spec } of specs) {
         if (negative) {
           this.excluded.set(spec.key, spec)
           continue
         }
+        this.paths.set(spec.key, spec)
         for (const [key, exclusion] of this.excluded) {
           if (key === spec.key || (!exclusion.glob && (
             contains(exclusion.base, spec.base) || contains(exclusion.canonicalBase, spec.canonicalBase)
@@ -179,6 +156,7 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
           }
         }
       }
+      this.scheduleSync()
       return this
     }
 
@@ -195,7 +173,7 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
             }
           }
         }
-        this.syncRoots()
+        this.scheduleSync()
       }
       return this
     }
@@ -223,8 +201,7 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
       this.paths.clear()
       this.excluded.clear()
       this.roots.clear()
-      this.candidateRoots.clear()
-      this.candidateAncestors.clear()
+      this.pendingRoots.clear()
       this.removeAllListeners()
     }
 
@@ -276,79 +253,71 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
       }
     }
 
-    private indexRoot(key: string): void {
-      this.candidateRoots.add(key)
-      for (const ancestor of ancestors(key)) this.candidateAncestors.add(ancestor)
+    private scheduleSync(): void {
+      this.needsSync = true
+      if (this.syncScheduled) return
+      this.syncScheduled = true
+      setImmediate(() => { void this.drainChanges() })
     }
 
-    private tryAddPath(spec: WatchPath): boolean {
-      const key = rootKey(spec.root)
-      if (!this.rootsSynchronized || this.paths.has(spec.key) || this.candidateRoots.has(key)) {
-        return false
+    private async drainChanges(): Promise<void> {
+      while (!this.closed && this.needsSync) {
+        this.needsSync = false
+        try {
+          await this.syncRoots()
+        } catch (error) {
+          if (!this.ignoreError(error)) this.reportError(error)
+        }
       }
-
-      if (!hasAncestor(key, this.candidateRoots)) {
-        if (this.candidateAncestors.has(key)) return false
-        this.watcher.add(spec.root)
-        this.roots.add(spec.root)
+      this.syncScheduled = false
+      if (!this.closed && !this.readyEmitted) {
+        queueMicrotask(() => {
+          if (this.closed || this.syncScheduled) return
+          this.readyEmitted = true
+          this.emit('ready')
+        })
       }
-      this.paths.set(spec.key, spec)
-      this.indexRoot(key)
-      return true
     }
 
-    private syncRoots(): void {
-      this.rootsSynchronized = false
-      this.candidateRoots.clear()
-      this.candidateAncestors.clear()
+    private async syncRoots(): Promise<void> {
       const candidates = new Set([...this.paths.values()].map((spec) => spec.root))
+      const candidateKeys = new Set<string>()
       const aliases = new Set<string>()
       for (const root of candidates) {
         const key = rootKey(root)
-        if (this.candidateRoots.has(key)) aliases.add(key)
-        this.indexRoot(key)
+        if (candidateKeys.has(key)) aliases.add(key)
+        candidateKeys.add(key)
       }
       const roots = new Set([...candidates].filter((root) => {
         const key = rootKey(root)
-        return !aliases.has(key) && !hasAncestor(key, this.candidateRoots)
+        return !aliases.has(key) && !hasAncestor(key, candidateKeys)
       }))
-      const removed: string[] = []
+      const rootKeys = new Set([...roots].map(rootKey))
+
       for (const root of this.roots) {
-        if (!roots.has(root)) {
-          this.watcher.remove(root)
-          this.roots.delete(root)
-          removed.push(root)
-        }
+        if (roots.has(root)) continue
+        this.watcher.remove(root)
+        this.roots.delete(root)
+        // Retain the removed path for re-inclusion if a broader root covers it.
+        this.pendingRoots.add(root)
       }
-      const added = [...roots].filter((root) => !this.roots.has(root))
-      if (added.length > 0) {
-        try {
-          this.watcher.add(added)
-        } catch (error) {
-          // Recover the successful prefix so add() can restore the previous roots.
-          for (const root of added.slice(0, -1)) {
-            try {
-              this.watcher.add(root)
-              this.roots.add(root)
-            } catch {
-              break
-            }
-          }
-          throw error
-        }
-        for (const root of added) this.roots.add(root)
+
+      const pending = new Set<string>()
+      for (const root of roots) {
+        if (!this.roots.has(root) || this.pendingRoots.has(root)) pending.add(root)
+        this.roots.add(root)
       }
-      // Native remove() leaves an exclusion. Clear it when a broader root
-      // replaces the removed root; add() reuses that broader native watch.
-      if (removed.length > 0) {
-        const rootKeys = new Set([...roots].map(rootKey))
-        const reincluded = removed.filter((root) => {
-          const key = rootKey(root)
-          return rootKeys.has(key) || hasAncestor(key, rootKeys)
-        })
-        if (reincluded.length > 0) this.watcher.add(reincluded)
+      for (const root of this.pendingRoots) {
+        const key = rootKey(root)
+        if (rootKeys.has(key) || hasAncestor(key, rootKeys)) pending.add(root)
       }
-      this.rootsSynchronized = true
+      this.pendingRoots = pending
+      if (pending.size === 0) return
+
+      // A failed native batch may have registered some roots. Keep them tracked
+      // for removal and retry the additions and re-inclusions on the next update.
+      await this.watcher[registerPaths]([...pending])
+      pending.clear()
     }
 
     private includes(path: string): boolean {
