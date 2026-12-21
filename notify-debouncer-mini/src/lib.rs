@@ -58,7 +58,7 @@
 use rustc_hash::FxBuildHasher;
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{RecvTimeoutError, Sender},
     time::{Duration, Instant},
 };
@@ -66,7 +66,7 @@ use std::{
 pub use notify;
 pub use notify_types::debouncer_mini::{DebouncedEvent, DebouncedEventKind};
 
-use notify::{Error, Event, RecommendedWatcher, Watcher};
+use notify::{Error, Event, RecommendedWatcher, WatchMode, Watcher};
 
 /// The set of requirements for watcher debounce event handling functions.
 ///
@@ -337,6 +337,11 @@ impl<T: Watcher> Debouncer<T> {
     pub fn watcher(&mut self) -> &mut dyn Watcher {
         &mut self.watcher
     }
+
+    /// Register multiple new watch paths. See [`Watcher::watch_multiple`].
+    pub fn watch_multiple(&mut self, paths: &[&Path], watch_mode: WatchMode) -> notify::Result<()> {
+        self.watcher.watch_multiple(paths, watch_mode)
+    }
 }
 
 impl<T: Watcher> Drop for Debouncer<T> {
@@ -429,7 +434,6 @@ pub fn new_debouncer<F: DebounceEventHandler>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::WatchMode;
     use std::fs;
     use tempfile::tempdir;
 

@@ -262,17 +262,28 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
           removed.push(root)
         }
       }
-      for (const root of roots) {
-        if (!this.roots.has(root)) {
-          this.watcher.add(root)
-          this.roots.add(root)
+      const added = roots.filter((root) => !this.roots.has(root))
+      if (added.length > 0) {
+        try {
+          this.watcher.add(added)
+        } catch (error) {
+          // Recover the successful prefix so add() can restore the previous roots.
+          for (const root of added.slice(0, -1)) {
+            try {
+              this.watcher.add(root)
+              this.roots.add(root)
+            } catch {
+              break
+            }
+          }
+          throw error
         }
+        for (const root of added) this.roots.add(root)
       }
       // Native remove() leaves an exclusion. Clear it when a broader root
       // replaces the removed root; add() reuses that broader native watch.
-      for (const root of removed) {
-        if (roots.some((parent) => contains(parent, root))) this.watcher.add(root)
-      }
+      const reincluded = removed.filter((root) => roots.some((parent) => contains(parent, root)))
+      if (reincluded.length > 0) this.watcher.add(reincluded)
     }
 
     private includes(path: string): boolean {

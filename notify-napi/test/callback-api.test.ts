@@ -52,6 +52,44 @@ for (const useDebounce of [false, true]) {
       rmSync(root, { recursive: true, force: true })
     }
   })
+
+  test(`adding multiple watch roots with useDebounce=${useDebounce}`, async () => {
+    const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'rolldown-notify-bulk-add-'))
+    const directory = join(root, 'src')
+    const child = join(directory, 'child.js')
+    const file = join(root, 'entry.js')
+    mkdirSync(directory)
+    writeFileSync(child, 'before')
+    writeFileSync(file, 'before')
+    const events: WatcherEvent[] = []
+    const watcher = new Watcher((event) => events.push(event), {
+      usePolling: true,
+      pollInterval: 25,
+      useDebounce,
+    })
+    try {
+      expect(watcher.add([directory, child, file, file])).toBe(watcher)
+      expect(watcher.isWatched(child)).toBe(true)
+      expect(watcher.isWatched(file)).toBe(true)
+      watcher.remove(child)
+      expect(watcher.isWatched(child)).toBe(false)
+      watcher.add([child, file])
+      expect(watcher.isWatched(child)).toBe(true)
+
+      for (const path of [child, file]) {
+        const mtime = Math.floor(statSync(path).mtimeMs / 1000) + 2
+        writeFileSync(path, 'after')
+        utimesSync(path, mtime, mtime)
+      }
+      await expect.poll(() => events, { timeout: 2000 }).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'change', path: child }),
+        expect.objectContaining({ kind: 'change', path: file }),
+      ]))
+    } finally {
+      watcher.close()
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 }
 
 test('polling compares contents when modification times are unchanged', async () => {

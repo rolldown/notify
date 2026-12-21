@@ -382,6 +382,37 @@ pub trait Watcher {
     /// Paths that are ignored by [`Config::with_ignored`] are not watched.
     fn watch(&mut self, path: &Path, watch_mode: WatchMode) -> Result<()>;
 
+    /// Begin watching multiple new paths with the same watch mode.
+    ///
+    /// Uses [`Watcher::paths_mut`] so backends can apply the additions in one batch.
+    /// If adding or committing fails, the watcher attempts to remove the paths it
+    /// tried to add and returns the original error. Pass only paths that are not
+    /// already registered, since cleanup may remove existing watches at those paths.
+    fn watch_multiple(&mut self, paths: &[&Path], watch_mode: WatchMode) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+
+        let mut batch = self.paths_mut();
+        let mut attempted = 0;
+        let added = paths.iter().try_for_each(|path| {
+            attempted += 1;
+            batch.add(path, watch_mode)
+        });
+        // Finalize the batch even when an add fails so cleanup starts from a committed state.
+        let committed = batch.commit();
+        if let Err(error) = added.and(committed) {
+            let mut batch = self.paths_mut();
+            for path in paths[..attempted].iter().rev() {
+                let _ = batch.remove(path);
+            }
+            let _ = batch.commit();
+            return Err(error);
+        }
+
+        Ok(())
+    }
+
     /// Stop watching a path.
     ///
     /// # Errors
@@ -516,7 +547,9 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use super::{Config, Event, RecommendedWatcher, Result, Watcher};
+    use super::{
+        Config, ErrorKind, Event, PollWatcher, RecommendedWatcher, Result, TargetMode, Watcher,
+    };
     use crate::{config::WatchMode, test::*};
 
     fn iter_with_timeout(rx: &mpsc::Receiver<Result<Event>>) -> impl Iterator<Item = Event> + '_ {
@@ -562,6 +595,30 @@ mod tests {
         }
 
         panic!("did not receive expected event");
+    }
+
+    #[test]
+    fn watch_multiple_rolls_back() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = testdir();
+        let added = dir.path().join("added");
+        let missing = dir.path().join("missing");
+        fs::create_dir(&added)?;
+
+        let mut watcher = PollWatcher::new(|_| {}, Config::default().with_manual_polling())?;
+        let mode = WatchMode {
+            target_mode: TargetMode::NoTrack,
+            ..WatchMode::non_recursive()
+        };
+        let error = watcher
+            .watch_multiple(&[&added, &missing], mode)
+            .unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::PathNotFound));
+        assert_eq!(error.paths, [missing]);
+        assert!(matches!(
+            watcher.unwatch(&added).unwrap_err().kind,
+            ErrorKind::WatchNotFound
+        ));
+        Ok(())
     }
 
     #[test]
