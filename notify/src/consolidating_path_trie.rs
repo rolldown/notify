@@ -60,6 +60,43 @@ impl<T> PathTrieNode<T> {
         }
         max
     }
+
+    /// Find the shallowest depth at which watch roots can be consolidated.
+    ///
+    /// Follow single-child nodes to the first fork. If any child is still
+    /// expandable, protect the fork to keep those subtrees separate. If all
+    /// children are leaves, allow consolidation at the fork. A chain ending
+    /// in a leaf needs no protection and returns 0.
+    ///
+    /// For `/a/x/y`, `/a/x/z`, and `/b/w/v`, the first fork is `/` (depth 1).
+    /// Return 2 to keep `/a` and `/b` separate.
+    ///
+    /// For `/root/a/b/file0`, `/root/a/b/file1`, and `/root/a/b/file2`, the
+    /// first fork is `/root/a/b` (depth 4). Return 4 so the files can be
+    /// consolidated into that directory.
+    fn min_consolidation_depth(&self, is_leaf: impl Fn(&Self) -> bool) -> usize {
+        let mut node = self;
+        let mut depth = 0;
+        while !is_leaf(node) {
+            match node.children.as_slice() {
+                [(_, child)] => {
+                    node = child;
+                    depth += 1;
+                }
+                children => {
+                    // Check if any child of the branching node has further depth
+                    // (i.e., children that are not leaves). If so, the branches represent
+                    // distinct subtrees that should be protected from cross-subtree merging.
+                    let has_expandable_child = children.iter().any(|(_, child)| !is_leaf(child));
+                    if has_expandable_child {
+                        return depth + 1;
+                    }
+                    return depth;
+                }
+            }
+        }
+        0
+    }
 }
 
 #[derive(Debug)]
@@ -76,7 +113,12 @@ impl<T> PathTrie<T> {
 
     /// Insert a path with the given value.
     pub fn insert(&mut self, path: impl AsRef<Path>, value: T) -> &mut PathTrieNode<T> {
-        let path = path.as_ref();
+        let node = self.get_or_insert_node(path.as_ref());
+        node.value = Some(value);
+        node
+    }
+
+    fn get_or_insert_node(&mut self, path: &Path) -> &mut PathTrieNode<T> {
         let mut current = &mut self.root;
         for component in path.components() {
             let key = component.as_os_str();
@@ -91,7 +133,6 @@ impl<T> PathTrie<T> {
                 }
             }
         }
-        current.value = Some(value);
         current
     }
 
@@ -253,65 +294,15 @@ impl ConsolidatingPathTrie {
         }
     }
 
-    /// Find the depth below which consolidation is safe.
-    ///
-    /// Walks from the trie root following single-child nodes until hitting
-    /// a node with multiple children (a divergence point). If there are
-    /// multiple branching levels, the first divergence is protected to
-    /// prevent merging distinct subtrees. If there's only one branching
-    /// level (single chain to leaf fan-out), consolidation is allowed
-    /// at the branching point.
-    ///
-    /// Example 1: watching `/a/x/y`, `/a/x/z`, `/b/w/v`
-    ///   First fork at `/` (depth 1), children `a` and `b` have subtrees.
-    ///   Returns 2 (`/a` and `/b` are never merged into `/`).
-    ///
-    /// Example 2: watching `/root/a/b/file0` .. `/root/a/b/file19`
-    ///   First fork at `b` (depth 4), all children are leaves.
-    ///   Returns 4 (files can be merged into `/root/a/b`).
-    fn min_consolidation_depth(&self) -> usize {
-        let mut node = &self.trie.root;
-        let mut depth = 0;
-        let first_branch_depth;
-
-        // Walk single-child nodes to find first divergence
-        loop {
-            if node.children.len() <= 1 {
-                if let Some((_, child)) = node.children.first() {
-                    node = child;
-                    depth += 1;
-                } else {
-                    return 0;
-                }
-            } else {
-                first_branch_depth = depth;
-                break;
-            }
-        }
-
-        // Check if any child of the branching node has further depth
-        // (i.e., children that are not leaves). If so, the branches represent
-        // distinct subtrees that should be protected from cross-subtree merging.
-        let children_have_depth = node
-            .children
-            .iter()
-            .any(|(_, child)| !child.children.is_empty());
-
-        if children_have_depth {
-            // Children have subtrees: protect the divergence point
-            first_branch_depth + 1
-        } else {
-            // All children are leaves: single level, allow consolidation
-            first_branch_depth
-        }
-    }
-
     pub fn values(&mut self) -> Vec<PathBuf> {
         if self.max_paths > 0 {
             let max_paths = self.max_paths;
             let mut count = self.trie.root.count_values();
             if count > max_paths {
-                let min_depth = self.min_consolidation_depth();
+                let min_depth = self
+                    .trie
+                    .root
+                    .min_consolidation_depth(|node| node.children.is_empty());
                 let mut depth = self.trie.root.max_value_depth(0);
 
                 // O(D × N) where D = depth range, N = trie nodes. Could be O(N)
