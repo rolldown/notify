@@ -885,6 +885,7 @@ mod tests {
         ignoring_channel()
     }
 
+    // Every stream runs on a new thread, so the thread ID identifies the stream.
     fn stream_thread(watcher: &TestWatcher<FsEventWatcher>) -> Option<thread::ThreadId> {
         let (_, thread) = watcher.watcher.runloop.as_ref()?;
         Some(thread.thread().id())

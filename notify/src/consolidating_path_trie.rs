@@ -61,7 +61,19 @@ impl<T> PathTrieNode<T> {
         max
     }
 
-    /// Protect the first divergence when its children have further branches.
+    /// Find the shallowest depth at which watch roots can be consolidated.
+    ///
+    /// Follow single-child nodes to the first fork. If any child is still
+    /// expandable, protect the fork to keep those subtrees separate. If all
+    /// children are leaves, allow consolidation at the fork. A chain ending
+    /// in a leaf needs no protection and returns 0.
+    ///
+    /// For `/a/x/y`, `/a/x/z`, and `/b/w/v`, the first fork is `/` (depth 1).
+    /// Return 2 to keep `/a` and `/b` separate.
+    ///
+    /// For `/root/a/b/file0`, `/root/a/b/file1`, and `/root/a/b/file2`, the
+    /// first fork is `/root/a/b` (depth 4). Return 4 so the files can be
+    /// consolidated into that directory.
     fn min_consolidation_depth(&self, is_leaf: impl Fn(&Self) -> bool) -> usize {
         let mut node = self;
         let mut depth = 0;
