@@ -362,6 +362,51 @@ struct StreamContextInfo {
     ignore_filter: IgnoreFilter,
 }
 
+impl StreamContextInfo {
+    fn emit_events(&self, path: &Path, flag: &StreamFlags, mut emit: impl FnMut(&Path, Event)) {
+        let mut handle_event = false;
+        for (watch_path, r) in &self.recursive_info {
+            if path.starts_with(watch_path) {
+                if *r || &path == watch_path {
+                    handle_event = true;
+                    break;
+                } else if let Some(parent_path) = path.parent()
+                    && parent_path == watch_path
+                {
+                    handle_event = true;
+                    break;
+                }
+            }
+        }
+
+        if !handle_event {
+            return;
+        }
+
+        // FSEvents cannot skip ignored paths, so drop their events here
+        let kind = if flag.contains(StreamFlags::IS_DIR) {
+            EntryKind::Dir
+        } else if flag.intersects(StreamFlags::IS_FILE | StreamFlags::IS_SYMLINK) {
+            EntryKind::File
+        } else {
+            EntryKind::Unknown
+        };
+        if self.ignore_filter.is_ignored(path, kind) {
+            return;
+        }
+
+        tracing::trace!(?path, ?flag, "FSEvent event received");
+
+        let translated_count = translated_event_count(flag, true);
+        if translated_count == 0 {
+            return;
+        }
+
+        let root_path_exists = flag.contains(StreamFlags::ROOT_CHANGED) && path.exists();
+        translate_flags_with(flag, true, root_path_exists, |event| emit(path, event));
+    }
+}
+
 // Free the context when the stream created by `FSEventStreamCreate` is released.
 extern "C-unwind" fn release_context(info: *const libc::c_void) {
     // Safety:
@@ -736,8 +781,7 @@ unsafe fn callback_impl(
     _event_ids: NonNull<fs::FSEventStreamEventId>,     // const FSEventStreamEventId eventIds[]
 ) {
     let event_paths = event_paths.as_ptr() as *const *const libc::c_char;
-    let info = info as *const StreamContextInfo;
-    let event_handler_mutex = unsafe { &(*info).event_handler };
+    let info = unsafe { &*info.cast::<StreamContextInfo>() };
     let mut event_handler_guard = None;
 
     for p in 0..num_events {
@@ -760,50 +804,11 @@ unsafe fn callback_impl(
             "FSEvent raw event received"
         );
 
-        let mut handle_event = false;
-        for (watch_path, r) in unsafe { &(*info).recursive_info } {
-            if path.starts_with(watch_path) {
-                if *r || &path == watch_path {
-                    handle_event = true;
-                    break;
-                } else if let Some(parent_path) = path.parent()
-                    && parent_path == watch_path
-                {
-                    handle_event = true;
-                    break;
-                }
-            }
-        }
-
-        if !handle_event {
-            continue;
-        }
-
-        // FSEvents cannot skip ignored paths, so drop their events here
-        let kind = if flag.contains(StreamFlags::IS_DIR) {
-            EntryKind::Dir
-        } else if flag.intersects(StreamFlags::IS_FILE | StreamFlags::IS_SYMLINK) {
-            EntryKind::File
-        } else {
-            EntryKind::Unknown
-        };
-        if unsafe { &(*info).ignore_filter }.is_ignored(path, kind) {
-            continue;
-        }
-
-        tracing::trace!(?path, ?flag, "FSEvent event received");
-
-        let translated_count = translated_event_count(&flag, true);
-        if translated_count == 0 {
-            continue;
-        }
-
-        let root_path_exists = flag.contains(StreamFlags::ROOT_CHANGED) && path.exists();
-        translate_flags_with(&flag, true, root_path_exists, |mut ev| {
+        info.emit_events(path, &flag, |path, mut ev| {
             ev.paths.push(path.to_path_buf());
 
             let event_handler =
-                event_handler_guard.get_or_insert_with(|| match event_handler_mutex.lock() {
+                event_handler_guard.get_or_insert_with(|| match info.event_handler.lock() {
                     Ok(guard) => guard,
                     Err(poisoned) => poisoned.into_inner(),
                 });
@@ -880,14 +885,13 @@ mod tests {
         ignoring_channel()
     }
 
+    fn stream_thread(watcher: &TestWatcher<FsEventWatcher>) -> Option<thread::ThreadId> {
+        let (_, thread) = watcher.watcher.runloop.as_ref()?;
+        Some(thread.thread().id())
+    }
+
     #[test]
     fn ignored_path_does_not_restart_the_stream() {
-        // every stream runs on a new thread
-        fn stream_thread(watcher: &TestWatcher<FsEventWatcher>) -> Option<thread::ThreadId> {
-            let (_, thread) = watcher.watcher.runloop.as_ref()?;
-            Some(thread.thread().id())
-        }
-
         let tmpdir = testdir();
         let root = tmpdir.path();
         let ignored = root.join("node_modules");
