@@ -84,7 +84,11 @@ impl<T> PathTrieNode<T> {
                     depth += 1;
                 }
                 children => {
-                    return depth + usize::from(children.iter().any(|(_, child)| !is_leaf(child)));
+                    let has_expandable_child = children.iter().any(|(_, child)| !is_leaf(child));
+                    if has_expandable_child {
+                        return depth + 1;
+                    }
+                    return depth;
                 }
             }
         }
