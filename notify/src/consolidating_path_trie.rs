@@ -84,6 +84,9 @@ impl<T> PathTrieNode<T> {
                     depth += 1;
                 }
                 children => {
+                    // Check if any child of the branching node has further depth
+                    // (i.e., children that are not leaves). If so, the branches represent
+                    // distinct subtrees that should be protected from cross-subtree merging.
                     let has_expandable_child = children.iter().any(|(_, child)| !is_leaf(child));
                     if has_expandable_child {
                         return depth + 1;
