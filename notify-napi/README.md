@@ -12,25 +12,41 @@ const watcher = watch(
     ignored: ['**/node_modules/**', '**/*.map', '!**/keep.map'],
   },
 )
-
-watcher.add('/another/root')
-watcher.remove('/project')
-watcher.close()
 ```
+
+The `watch()` helper registers its initial paths before returning. `add()`
+returns the watcher immediately. Calls in the same turn are automatically
+submitted as one batch for background registration. Registration failures are
+delivered to the callback as `error` events. Use `isWatched(path)` to check
+whether registration has completed for a path.
+
+```js
+import { Watcher } from '@rolldown/notify'
+
+const watcher = new Watcher((event) => console.log(event.kind, event.path))
+watcher.add('/shared/one.css')
+watcher.add('/shared/two.css')
+```
+
+`remove()` applies earlier queued registrations before removing paths. Closing
+discards queued registrations that have yet to start.
 
 ## Chokidar-like API
 
 The separate `@rolldown/notify/chokidar` entry point adapts the callback API to Chokidar's EventEmitter interface:
 
 ```js
+import { once } from 'node:events'
 import chokidar from '@rolldown/notify/chokidar'
 
 const watcher = chokidar.watch('/project')
 watcher.on('change', (path) => console.log(path))
-await watcher.close()
+await once(watcher, 'ready')
 ```
 
-Watch paths support Chokidar v3-style globs.
+Watch paths support Chokidar v3-style globs. The watcher batches `add()` calls
+automatically. It emits `ready` after processing the initial paths and reports
+asynchronous registration failures through `error` events.
 
 Existing files do not emit initial events, and a directory event does not synthesize events for its descendants. Removed paths whose type is unavailable from the backend emit `unlink`.
 

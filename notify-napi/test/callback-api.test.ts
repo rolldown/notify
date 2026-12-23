@@ -6,6 +6,7 @@ import { setImmediate as immediate, setTimeout as delay } from 'node:timers/prom
 import { beforeAll, expect, test } from 'vitest'
 import { Watcher, watch, type WatcherEvent } from '@rolldown/notify'
 import * as chokidar from '@rolldown/notify/chokidar'
+import { createWatcherApi } from '@rolldown/notify/factory'
 import * as binding from '../dist/binding.mjs'
 
 beforeAll(() => {
@@ -69,12 +70,11 @@ for (const useDebounce of [false, true]) {
     })
     try {
       expect(watcher.add([directory, child, file, file])).toBe(watcher)
-      expect(watcher.isWatched(child)).toBe(true)
-      expect(watcher.isWatched(file)).toBe(true)
+      await expect.poll(() => watcher.isWatched(child) && watcher.isWatched(file)).toBe(true)
       watcher.remove(child)
       expect(watcher.isWatched(child)).toBe(false)
       watcher.add([child, file])
-      expect(watcher.isWatched(child)).toBe(true)
+      await expect.poll(() => watcher.isWatched(child)).toBe(true)
 
       for (const path of [child, file]) {
         const mtime = Math.floor(statSync(path).mtimeMs / 1000) + 2
@@ -91,6 +91,82 @@ for (const useDebounce of [false, true]) {
     }
   })
 }
+
+test.each([true, false])('queued adds register automatically with usePolling=%s', async (usePolling) => {
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'rolldown-notify-queue-'))
+  const first = join(root, 'first')
+  const second = join(root, 'second')
+  for (const dir of [first, second]) mkdirSync(dir)
+  const events: WatcherEvent[] = []
+  const watcher = new Watcher((event) => events.push(event), {
+    usePolling,
+    pollInterval: 25,
+  })
+  try {
+    expect(watcher.add(first)).toBe(watcher)
+    expect(watcher.isWatched(first)).toBe(false)
+    watcher.add(second)
+    await expect.poll(() => watcher.isWatched(first) && watcher.isWatched(second)).toBe(true)
+
+    const files = [first, second].map((dir) => {
+      expect(watcher.isWatched(dir)).toBe(true)
+      const file = join(dir, 'entry.js')
+      writeFileSync(file, '')
+      return file
+    })
+    await expect.poll(() => events, { timeout: 2000 }).toEqual(expect.arrayContaining(
+      files.map((path) => expect.objectContaining({ path, kind: 'add' })),
+    ))
+  } finally {
+    watcher.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('callback additions batch automatically and report registration errors', async () => {
+  const attempts: string[][] = []
+  const { Watcher } = createWatcherApi({
+    Watcher: class extends binding.Watcher {
+      override async add(paths: string[]): Promise<void> {
+        attempts.push(paths)
+        throw new Error('watch failed')
+      }
+    },
+  })
+  const events: WatcherEvent[] = []
+  const watcher = new Watcher((event) => events.push(event), { usePolling: true })
+  const first = join(process.cwd(), 'first.js')
+  const second = join(process.cwd(), 'second.js')
+  try {
+    expect(watcher.add(first).add(second)).toBe(watcher)
+    expect(attempts).toEqual([])
+    await expect.poll(() => events).toEqual([{ kind: 'error', error: 'watch failed' }])
+    expect(attempts).toEqual([[first, second]])
+  } finally {
+    watcher.close()
+  }
+})
+
+test('native remove orders itself after queued additions', async () => {
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'rolldown-notify-queue-remove-'))
+  const removed = join(root, 'removed.js')
+  const kept = join(root, 'kept.js')
+  for (const file of [removed, kept]) writeFileSync(file, '')
+  const watcher = new binding.Watcher(() => {}, { usePolling: true })
+  try {
+    const additions = [watcher.add([removed]), watcher.add([kept])]
+    watcher.remove([removed])
+    await Promise.all(additions)
+    expect(watcher.isWatched(removed)).toBe(false)
+    expect(watcher.isWatched(kept)).toBe(true)
+
+    watcher.close()
+    expect(() => watcher.add([removed])).toThrow(/watcher is closed/)
+  } finally {
+    watcher.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
 
 test('polling compares contents when modification times are unchanged', async () => {
   const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'rolldown-notify-contents-'))
@@ -214,7 +290,7 @@ test('native binding supports negated ignored globs', async () => {
     pollInterval: 25,
   })
   try {
-    watcher.add([root])
+    watcher.addSync([root])
     expect(watcher.isWatched(dropped)).toBe(false)
     expect(watcher.isWatched(kept)).toBe(true)
     await delay(50)
@@ -233,7 +309,7 @@ test('watch closes the native watcher when add fails', () => {
   const modulePath = new URL('../dist/index.mjs', import.meta.url).href
   const script = `
     const binding = await import(${JSON.stringify(new URL('../dist/binding.mjs', import.meta.url).href)})
-    binding.Watcher.prototype.add = () => { throw new Error('watch failed') }
+    binding.Watcher.prototype.addSync = () => { throw new Error('watch failed') }
     const { watch } = await import(${JSON.stringify(modulePath)})
     try { watch('.', () => {}) } catch {}
   `
@@ -266,6 +342,7 @@ test('adding a polling root after a change does not block without debouncing', (
     utimesSync(first, time + 2, time + 2)
     watcher.add(second)
     watcher.remove(first)
+    if (!watcher.isWatched(second)) throw new Error('Expected queued registration to precede removal')
     watcher.close()
   `
   try {

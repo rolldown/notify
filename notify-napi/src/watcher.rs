@@ -1,12 +1,15 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
     time::Duration,
 };
 
 use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
-use napi::{Status, bindgen_prelude::*};
+use napi::{Status, Task, bindgen_prelude::*};
 use napi_derive::napi;
 use notify::{
     Config, Event, EventKind, PollWatcher, RecommendedWatcher, WatchMode, Watcher as _,
@@ -115,11 +118,57 @@ impl WatchState {
 
 #[napi]
 pub struct Watcher {
-    inner: Mutex<Option<Backend>>,
+    core: Arc<WatcherCore>,
     callback: Arc<Mutex<Option<WatcherCallback>>>,
     ignored: Arc<IgnoredGlobs>,
+}
+
+struct WatcherCore {
+    inner: Mutex<Option<Backend>>,
     state: Arc<Mutex<WatchState>>,
     canonicalize_paths: bool,
+    pending: Mutex<Option<VecDeque<AddBatch>>>,
+}
+
+struct AddBatch {
+    paths: Vec<PathBuf>,
+    done: Sender<Result<()>>,
+}
+
+pub struct RegisterAdds {
+    core: Arc<WatcherCore>,
+    done: Receiver<Result<()>>,
+}
+
+#[napi]
+impl Task for RegisterAdds {
+    type Output = ();
+    type JsValue = ();
+
+    fn compute(&mut self) -> Result<()> {
+        let mut backend = self.core.lock_backend()?;
+        // Any worker can apply earlier batches while holding the backend lock.
+        // This preserves submission order even when libuv starts tasks out of order.
+        loop {
+            match self.done.try_recv() {
+                Ok(result) => return result,
+                Err(TryRecvError::Disconnected) => return Err(watcher_closed()),
+                Err(TryRecvError::Empty) => {}
+            }
+            let backend = backend.as_mut().ok_or_else(watcher_closed)?;
+            let batch = self
+                .core
+                .lock_pending()?
+                .as_mut()
+                .and_then(VecDeque::pop_front)
+                .ok_or_else(watcher_closed)?;
+            self.core.apply_batch(backend, &batch);
+        }
+    }
+
+    fn resolve(&mut self, _env: Env, output: ()) -> Result<()> {
+        Ok(output)
+    }
 }
 
 #[napi]
@@ -221,30 +270,175 @@ impl Watcher {
         };
 
         Ok(Self {
-            inner: Mutex::new(Some(backend)),
+            core: Arc::new(WatcherCore {
+                inner: Mutex::new(Some(backend)),
+                state,
+                canonicalize_paths,
+                pending: Mutex::new(Some(VecDeque::new())),
+            }),
             callback,
             ignored,
-            state,
-            canonicalize_paths,
         })
     }
 
+    /// Queue paths for registration on a worker. The promise resolves after registration.
     #[napi]
-    pub fn add(&self, paths: Vec<String>) -> Result<()> {
-        let mut backend = self.lock_backend()?;
-        let backend = backend
+    pub fn add(&self, paths: Vec<String>) -> Result<AsyncTask<RegisterAdds>> {
+        let paths = paths
+            .into_iter()
+            .map(|path| {
+                let path = PathBuf::from(path);
+                if path.is_absolute() {
+                    Ok(path)
+                } else {
+                    Ok(std::env::current_dir()?.join(path))
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (done, result) = mpsc::channel();
+        self.core
+            .lock_pending()?
             .as_mut()
-            .ok_or_else(|| Error::new(Status::GenericFailure, "watcher is closed"))?;
+            .ok_or_else(watcher_closed)?
+            .push_back(AddBatch { paths, done });
+        Ok(AsyncTask::new(RegisterAdds {
+            core: Arc::clone(&self.core),
+            done: result,
+        }))
+    }
+
+    /// Register paths before returning, after previously queued additions.
+    #[napi]
+    pub fn add_sync(&self, paths: Vec<String>) -> Result<()> {
+        let mut backend = self.core.lock_backend()?;
+        let backend = backend.as_mut().ok_or_else(watcher_closed)?;
+        self.core.apply_pending(backend)?;
+        self.core.register(backend, &paths)
+    }
+
+    #[napi]
+    pub fn remove(&self, paths: Vec<String>) -> Result<()> {
+        let mut backend = self.core.lock_backend()?;
+        let backend = backend.as_mut().ok_or_else(watcher_closed)?;
+        self.core.apply_pending(backend)?;
+        for path in paths {
+            let path = self.core.normalize_path(Path::new(&path))?;
+            let roots = self
+                .core
+                .lock_state()?
+                .roots
+                .keys()
+                .filter(|root| root.starts_with(&path))
+                .cloned()
+                .collect::<Vec<_>>();
+            for root in roots {
+                let is_dir = self.core.lock_state()?.roots.remove(&root);
+                if let Err(error) = backend.unwatch(&root) {
+                    if let Some(is_dir) = is_dir {
+                        self.core.lock_state()?.roots.insert(root, is_dir);
+                    }
+                    return Err(notify_error(&error));
+                }
+            }
+            self.core.lock_state()?.excluded.insert(path);
+        }
+        Ok(())
+    }
+
+    #[napi]
+    pub fn is_watched(
+        &self,
+        path: String,
+        is_ignored: Option<Function<'_, String, bool>>,
+    ) -> Result<bool> {
+        if self.core.lock_pending()?.is_none() {
+            return Ok(false);
+        }
+        let path = Path::new(&path);
+        let absolute = absolute_path(path)?;
+        let canonical = self.core.normalize_path(path)?;
+        let state = self.core.lock_state()?;
+        // Polling reports followed links beneath a directory root under their
+        // alias. A symlink supplied as a root uses its canonical path instead.
+        let path = if state.root_for(&absolute).is_some() {
+            absolute
+        } else {
+            canonical
+        };
+        if !state.includes(&path, &self.ignored) {
+            return Ok(false);
+        }
+        drop(state);
+        // Evaluate JS ignores on the normalized path, on the caller's thread.
+        match is_ignored {
+            Some(is_ignored) => Ok(!is_ignored.call(path_string(path))?),
+            None => Ok(true),
+        }
+    }
+
+    #[napi]
+    pub fn close(&self) -> Result<()> {
+        self.core.lock_pending()?.take();
+        self.callback
+            .lock()
+            .map_err(|_| Error::new(Status::GenericFailure, "callback lock poisoned"))?
+            .take();
+        self.core.lock_backend()?.take();
+        Ok(())
+    }
+
+    #[napi(js_name = "ref")]
+    pub fn refer(&self, env: Env) -> Result<()> {
+        #[expect(deprecated)]
+        {
+            self.callback
+                .lock()
+                .map_err(|_| Error::new(Status::GenericFailure, "callback lock poisoned"))?
+                .as_mut()
+                .ok_or_else(|| Error::new(Status::GenericFailure, "watcher is closed"))?
+                .refer(&env)
+        }
+    }
+
+    #[napi]
+    pub fn unref(&self, env: Env) -> Result<()> {
+        #[expect(deprecated)]
+        {
+            self.callback
+                .lock()
+                .map_err(|_| Error::new(Status::GenericFailure, "callback lock poisoned"))?
+                .as_mut()
+                .ok_or_else(|| Error::new(Status::GenericFailure, "watcher is closed"))?
+                .unref(&env)
+        }
+    }
+}
+
+impl WatcherCore {
+    fn apply_batch(&self, backend: &mut Backend, batch: &AddBatch) {
+        let result = self.register(backend, &batch.paths);
+        let _ = batch.done.send(result);
+    }
+
+    fn apply_pending(&self, backend: &mut Backend) -> Result<()> {
+        let pending = std::mem::take(self.lock_pending()?.as_mut().ok_or_else(watcher_closed)?);
+        for batch in pending {
+            self.apply_batch(backend, &batch);
+        }
+        Ok(())
+    }
+
+    fn register(&self, backend: &mut Backend, paths: &[impl AsRef<Path>]) -> Result<()> {
         if paths.len() <= 1 {
             for path in paths {
-                self.add_path(backend, &self.normalize_path(&path)?)?;
+                self.add_path(backend, &self.normalize_path(path.as_ref())?)?;
             }
             return Ok(());
         }
 
         let mut normalized = Vec::with_capacity(paths.len());
         let normalization = paths.iter().try_for_each(|path| {
-            normalized.push(self.normalize_path(path)?);
+            normalized.push(self.normalize_path(path.as_ref())?);
             Ok(())
         });
         let roots = {
@@ -280,103 +474,6 @@ impl Watcher {
         normalization
     }
 
-    #[napi]
-    pub fn remove(&self, paths: Vec<String>) -> Result<()> {
-        let mut backend = self.lock_backend()?;
-        let backend = backend
-            .as_mut()
-            .ok_or_else(|| Error::new(Status::GenericFailure, "watcher is closed"))?;
-        for path in paths {
-            let path = self.normalize_path(&path)?;
-            let roots = self
-                .lock_state()?
-                .roots
-                .keys()
-                .filter(|root| root.starts_with(&path))
-                .cloned()
-                .collect::<Vec<_>>();
-            for root in roots {
-                let is_dir = self.lock_state()?.roots.remove(&root);
-                if let Err(error) = backend.unwatch(&root) {
-                    if let Some(is_dir) = is_dir {
-                        self.lock_state()?.roots.insert(root, is_dir);
-                    }
-                    return Err(notify_error(&error));
-                }
-            }
-            self.lock_state()?.excluded.insert(path);
-        }
-        Ok(())
-    }
-
-    #[napi]
-    pub fn is_watched(
-        &self,
-        path: String,
-        is_ignored: Option<Function<'_, String, bool>>,
-    ) -> Result<bool> {
-        if self.lock_backend()?.is_none() {
-            return Ok(false);
-        }
-        let absolute = absolute_path(&path)?;
-        let canonical = self.normalize_path(&path)?;
-        let state = self.lock_state()?;
-        // Polling reports followed links beneath a directory root under their
-        // alias. A symlink supplied as a root uses its canonical path instead.
-        let path = if state.root_for(&absolute).is_some() {
-            absolute
-        } else {
-            canonical
-        };
-        if !state.includes(&path, &self.ignored) {
-            return Ok(false);
-        }
-        drop(state);
-        // Evaluate JS ignores on the normalized path, on the caller's thread.
-        match is_ignored {
-            Some(is_ignored) => Ok(!is_ignored.call(path_string(path))?),
-            None => Ok(true),
-        }
-    }
-
-    #[napi]
-    pub fn close(&self) -> Result<()> {
-        self.callback
-            .lock()
-            .map_err(|_| Error::new(Status::GenericFailure, "callback lock poisoned"))?
-            .take();
-        self.lock_backend()?.take();
-        Ok(())
-    }
-
-    #[napi(js_name = "ref")]
-    pub fn refer(&self, env: Env) -> Result<()> {
-        #[expect(deprecated)]
-        {
-            self.callback
-                .lock()
-                .map_err(|_| Error::new(Status::GenericFailure, "callback lock poisoned"))?
-                .as_mut()
-                .ok_or_else(|| Error::new(Status::GenericFailure, "watcher is closed"))?
-                .refer(&env)
-        }
-    }
-
-    #[napi]
-    pub fn unref(&self, env: Env) -> Result<()> {
-        #[expect(deprecated)]
-        {
-            self.callback
-                .lock()
-                .map_err(|_| Error::new(Status::GenericFailure, "callback lock poisoned"))?
-                .as_mut()
-                .ok_or_else(|| Error::new(Status::GenericFailure, "watcher is closed"))?
-                .unref(&env)
-        }
-    }
-}
-
-impl Watcher {
     fn add_path(&self, backend: &mut Backend, path: &Path) -> Result<()> {
         let mut state = self.lock_state()?;
         if !path.ancestors().any(|root| state.roots.contains_key(root)) {
@@ -404,7 +501,13 @@ impl Watcher {
             .map_err(|_| Error::new(Status::GenericFailure, "watcher lock poisoned"))
     }
 
-    fn normalize_path(&self, path: &str) -> Result<PathBuf> {
+    fn lock_pending(&self) -> Result<std::sync::MutexGuard<'_, Option<VecDeque<AddBatch>>>> {
+        self.pending
+            .lock()
+            .map_err(|_| Error::new(Status::GenericFailure, "watch queue lock poisoned"))
+    }
+
+    fn normalize_path(&self, path: &Path) -> Result<PathBuf> {
         let path = absolute_path(path)?;
         Ok(if self.canonicalize_paths {
             canonicalize_path(&path)
@@ -414,12 +517,17 @@ impl Watcher {
     }
 }
 
-fn absolute_path(path: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(path);
+fn watcher_closed() -> Error {
+    Error::new(Status::GenericFailure, "watcher is closed")
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    let absolute;
     let path = if path.is_absolute() {
         path
     } else {
-        std::env::current_dir()?.join(path)
+        absolute = std::env::current_dir()?.join(path);
+        &absolute
     };
     let mut absolute = PathBuf::new();
     for component in path.components() {

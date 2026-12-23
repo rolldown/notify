@@ -11,12 +11,13 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs'
-import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test } from 'vitest'
 import { FSWatcher, watch, type WatchEventName } from '@rolldown/notify/chokidar'
+import { createChokidarApi } from '@rolldown/notify/factory/chokidar'
+import { Watcher as NativeWatcher } from '../dist/binding.mjs'
 
 function waitForEvent(
   watcher: FSWatcher,
@@ -145,6 +146,7 @@ test('polling compares contents when modification times are unchanged', async ()
     useDebounce: false,
   })
   try {
+    await once(watcher, 'ready')
     const changed = waitForEvent(watcher, 'change', (path) => path === file)
     writeFileSync(file, 'after!')
     utimesSync(file, time, time)
@@ -168,6 +170,7 @@ test('native watching supports disabling debouncing', async () => {
     debounceTickRate: 20,
   })
   try {
+    await once(watcher, 'ready')
     const changed = waitForEvent(watcher, 'change', (path) => path === file)
     writeFileSync(file, 'after')
     utimesSync(file, time + 2, time + 2)
@@ -194,6 +197,7 @@ test('honors the configured debounce delay', async () => {
     if (path === file) changedAt ??= performance.now()
   })
   try {
+    await once(watcher, 'ready')
     const changed = waitForEvent(watcher, 'change', (path) => path === file)
     const writtenAt = performance.now()
     writeFileSync(file, 'after')
@@ -304,26 +308,40 @@ for (const usePolling of [false, true]) {
   test(`glob unwatch preserves overlapping roots and supports re-add (polling: ${usePolling})`, async () => {
     const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'rolldown-notify-glob-unwatch-'))
     mkdirSync(join(root, 'src'))
+    let registrations = 0
+    const { watch } = createChokidarApi({
+      Watcher: class extends NativeWatcher {
+        override async add(paths: string[]): Promise<void> {
+          await super.add(paths)
+          registrations++
+        }
+      },
+    })
     const watcher = watch(['**/*.js', 'src/*.{js,ts}'], { cwd: root, usePolling, pollInterval: 25 })
     try {
       await once(watcher, 'ready')
+      const registrationsBeforeUnwatch = registrations
       watcher.unwatch('**/*.js')
       expect(watcher.isWatched('src/entry.js')).toBe(false)
+      await expect.poll(() => registrations).toBeGreaterThan(registrationsBeforeUnwatch)
       expect(watcher.isWatched('src/entry.ts')).toBe(true)
       expect(watcher.isWatched('elsewhere.ts')).toBe(false)
       let added = waitForEvent(watcher, 'add', (path) => path === 'src/entry.ts')
       writeFileSync(join(root, 'src', 'entry.ts'), 'one')
       await added
       watcher.add('**/*.js')
+      await expect.poll(() => watcher.isWatched('outside.js')).toBe(true)
       expect(watcher.isWatched('src/entry.js')).toBe(true)
       watcher.unwatch('src')
       expect(watcher.isWatched('src/entry.js')).toBe(false)
       expect(watcher.isWatched('outside.js')).toBe(true)
       watcher.add('src/deep/**/*.js')
-      expect(watcher.isWatched('src/entry.js')).toBe(true)
+      await expect.poll(() => watcher.isWatched('src/entry.js')).toBe(true)
+      const registrationsBeforeReplacement = registrations
       watcher.add('src')
       watcher.unwatch('**/*.js')
       expect(watcher.isWatched('src/entry.js')).toBe(false)
+      await expect.poll(() => registrations).toBeGreaterThan(registrationsBeforeReplacement)
       expect(watcher.isWatched('src/entry.css')).toBe(true)
       added = waitForEvent(watcher, 'add', (path) => path === 'src/entry.css')
       writeFileSync(join(root, 'src', 'entry.css'), 'visible')
@@ -394,7 +412,7 @@ for (const usePolling of [false, true]) {
       expect(watcher.isWatched('link/entry.js')).toBe(false)
       expect(watcher.isWatched('target/entry.js')).toBe(false)
       watcher.add('link/entry.js')
-      expect(watcher.isWatched('link/entry.js')).toBe(true)
+      await expect.poll(() => watcher.isWatched('link/entry.js')).toBe(true)
       expect(watcher.isWatched('target/entry.js')).toBe(true)
       watcher.unwatch('target')
       expect(watcher.isWatched('link/other.js')).toBe(false)
@@ -472,20 +490,22 @@ test('adding paths after ready registers them without initial events', async () 
   watcher.on('add', (path) => added.push(path))
   try {
     await once(watcher, 'ready')
-    watcher.add(second)
-    await delay(100)
-    expect(!added.includes(file)).toBeTruthy()
+    expect(watcher.add(second)).toBe(watcher)
+    expect(watcher.isWatched(file)).toBe(false)
+    await expect.poll(() => watcher.isWatched(file)).toBe(true)
+    expect(added).toEqual([])
   } finally {
     await watcher.close()
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('direct FSWatcher chaining registers paths and unwatch is synchronous', async () => {
+test('ready waits for initial additions and unwatch can cancel queued paths', async () => {
   const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'rolldown-notify-direct-'))
   const file = join(root, 'entry.js')
   writeFileSync(file, 'export default 1\n')
   const watcher = new FSWatcher().add(file)
+  expect(watcher.isWatched(file)).toBe(false)
   const events: [WatchEventName, string][] = []
   watcher.on('all', (event, path) => events.push([event, path]))
   try {
@@ -760,7 +780,7 @@ test('an implicitly watched child can be unwatched and re-added', async () => {
     await delay(100)
     expect(events).toEqual([])
     watcher.add(child)
-    expect(watcher.isWatched(file)).toBe(true)
+    await expect.poll(() => watcher.isWatched(file)).toBe(true)
     expect(events).toEqual([])
     const changed = waitForEvent(watcher, 'change', (path) => path === file)
     writeFileSync(file, 'export default 2\n')
@@ -771,17 +791,35 @@ test('an implicitly watched child can be unwatched and re-added', async () => {
   }
 })
 
-test('watch closes the native watcher when add fails', () => {
-  const script = `
-    const binding = await import(${JSON.stringify(new URL('../dist/binding.mjs', import.meta.url).href)})
-    binding.Watcher.prototype.add = () => { throw new Error('watch failed') }
-    const { watch } = await import(${JSON.stringify(new URL('../dist/chokidar.mjs', import.meta.url).href)})
-    try { watch('.') } catch {}
-  `
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
-    timeout: 2000,
-    encoding: 'utf8',
+test('add batches registration, emits errors asynchronously, and can retry', async () => {
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), 'rolldown-notify-add-error-'))
+  const files = ['first.js', 'second.js', 'third.js'].map((name) => join(root, name))
+  for (const file of files) writeFileSync(file, '')
+  const failure = new Error('watch failed')
+  const batches: string[][] = []
+  const { watch } = createChokidarApi({
+    Watcher: class extends NativeWatcher {
+      override async add(paths: string[]): Promise<void> {
+        batches.push(paths)
+        if (batches.length === 1) throw failure
+        await super.add(paths)
+      }
+    },
   })
-  expect(result.signal, result.stderr).toBe(null)
-  expect(result.status, result.stderr).toBe(0)
+  const watcher = watch(files[0], { usePolling: true })
+  try {
+    const error = once(watcher, 'error')
+    expect(watcher.add(files[1])).toBe(watcher)
+    expect(batches).toEqual([])
+    await expect(error).resolves.toEqual([failure])
+    expect(batches).toEqual([files.slice(0, 2)])
+    expect(watcher.isWatched(files[0])).toBe(false)
+
+    watcher.add(files[2])
+    await expect.poll(() => files.every((file) => watcher.isWatched(file))).toBe(true)
+    expect(batches).toEqual([files.slice(0, 2), files])
+  } finally {
+    await watcher.close()
+    rmSync(root, { recursive: true, force: true })
+  }
 })
