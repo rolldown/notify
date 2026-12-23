@@ -5,7 +5,7 @@
 //!
 //! [ref]: https://msdn.microsoft.com/en-us/library/windows/desktop/aa363950(v=vs.85).aspx
 
-use crate::consolidating_path_trie::ConsolidatingPathTrie;
+use crate::consolidating_path_trie::WatchPathTrie;
 use crate::filter::{EntryKind, IgnoreFilter};
 use crate::{
     BoundSender, Config, ErrorKind, PathsMut, Receiver, Sender, TargetMode, WatchMode, bounded,
@@ -79,79 +79,101 @@ fn normalize_path_separators(path: PathBuf) -> PathBuf {
 }
 
 /// The resolved OS-level coverage for a user watch request.
-#[derive(Debug, Clone)]
+#[derive(Debug, PartialEq, Eq)]
 struct ResolvedWatch {
     /// The directory we'd open with `CreateFileW` to receive content events
-    /// for this watch, plus whether the user asked for a recursive subtree.
-    primary: Option<(PathBuf, bool)>,
+    /// for this watch.
+    primary: Option<PathBuf>,
     /// Whether the watch also needs an auxiliary watch on the user path's
     /// direct parent so we can detect rename or delete events for the watched
     /// path itself.
     needs_tracked_parent: bool,
 }
 
-#[derive(Default)]
+struct Watch {
+    mode: WatchMode,
+    resolved: ResolvedWatch,
+}
+
 struct WatchRequests {
-    watches: HashMap<PathBuf, WatchMode, FxBuildHasher>,
-    resolved_watches: HashMap<PathBuf, ResolvedWatch, FxBuildHasher>,
+    watches: HashMap<PathBuf, Watch, FxBuildHasher>,
+    primary_paths: WatchPathTrie,
+    tracked_parents: HashMap<PathBuf, usize, FxBuildHasher>,
 }
 
 impl WatchRequests {
+    fn new() -> Self {
+        Self {
+            watches: HashMap::default(),
+            primary_paths: WatchPathTrie::new(),
+            tracked_parents: HashMap::default(),
+        }
+    }
+
     fn get_mode(&self, path: &Path) -> Option<WatchMode> {
-        self.watches.get(path).copied()
+        self.watches.get(path).map(|watch| watch.mode)
     }
 
     fn insert(&mut self, path: PathBuf, mode: WatchMode, resolved: ResolvedWatch) {
-        self.watches.insert(path.clone(), mode);
-        self.resolved_watches.insert(path, resolved);
+        if let Some(watch) = self.watches.get_mut(&path)
+            && watch.resolved == resolved
+        {
+            watch.mode = mode;
+            return;
+        }
+
+        self.remove(&path);
+        if let Some(primary) = &resolved.primary {
+            self.primary_paths.add(primary);
+        }
+        if resolved.needs_tracked_parent
+            && let Some(parent) = path.parent()
+        {
+            *self
+                .tracked_parents
+                .entry(parent.to_path_buf())
+                .or_default() += 1;
+        }
+        self.watches.insert(path, Watch { mode, resolved });
     }
 
     fn remove(&mut self, path: &Path) -> bool {
-        let removed = self.watches.remove(path).is_some();
-        self.resolved_watches.remove(path);
-        removed
-    }
-
-    fn expire_no_track(&mut self, path: &Path) {
-        if self
-            .get_mode(path)
-            .is_some_and(|mode| mode.target_mode == TargetMode::NoTrack)
+        let Some(watch) = self.watches.remove(path) else {
+            return false;
+        };
+        if let Some(primary) = &watch.resolved.primary {
+            self.primary_paths.remove(primary);
+        }
+        if watch.resolved.needs_tracked_parent
+            && let Some(parent) = path.parent()
         {
-            self.watches.remove(path);
+            let count = self
+                .tracked_parents
+                .get_mut(parent)
+                .expect("tracked parent");
+            *count -= 1;
+            if *count == 0 {
+                self.tracked_parents.remove(parent);
+            }
         }
+        true
     }
 
-    fn desired_handles(&mut self) -> HashMap<PathBuf, bool, FxBuildHasher> {
-        // The callback can expire a NoTrack watch before handles are reconciled.
-        self.resolved_watches
-            .retain(|path, _| self.watches.contains_key(path));
-
-        // Build `target`: the desired set of OS-level dirs to watch and their
-        // recursive flags. It is the consolidated primary dir requests, plus a
-        // non-recursive watch on the tracked parent of any watch that needs one.
-        let mut trie = ConsolidatingPathTrie::new(true, 0);
-        for resolved in self.resolved_watches.values() {
-            if let Some((dir, _)) = &resolved.primary {
-                trie.insert(dir);
-            }
-        }
-        let mut target: HashMap<PathBuf, bool, FxBuildHasher> = trie
-            .values()
+    fn desired_handles(&self) -> HashMap<PathBuf, bool, FxBuildHasher> {
+        // Primary handles cover their entire subtree. The user modes filter
+        // events, while a handle needed only to track a parent can be shallow.
+        let mut handles: HashMap<_, _, FxBuildHasher> = self
+            .primary_paths
+            .roots(0)
             .into_iter()
-            .map(|p| {
-                let recursive = compute_recursive_flag(&p, &self.resolved_watches);
-                (p, recursive)
-            })
+            .map(|path| (path, true))
             .collect();
-        for (path, resolved) in &self.resolved_watches {
-            if resolved.needs_tracked_parent
-                && let Some(parent) = path.parent()
-                && !target.contains_key(parent)
-            {
-                target.insert(parent.to_path_buf(), false);
+        for parent in self.tracked_parents.keys() {
+            if !handles.contains_key(parent) {
+                handles.insert(parent.clone(), false);
             }
         }
-        target
+        handles
     }
 
     fn covers_event(&self, path: &Path) -> bool {
@@ -243,7 +265,7 @@ impl ReadDirectoryChangesServer {
                         rx: action_rx,
                         event_handler,
                         cmd_tx,
-                        watches: Rc::new(RefCell::new(WatchRequests::default())),
+                        watches: Rc::new(RefCell::new(WatchRequests::new())),
                         watch_handles: HashMap::default(),
                         wakeup_sem,
                         ignore_filter,
@@ -374,7 +396,7 @@ impl ReadDirectoryChangesServer {
     /// Converge the open OS-level watch handles with the current set of user
     /// watches.
     fn rebuild_watch_handles(&mut self) -> Result<()> {
-        let target = self.watches.borrow_mut().desired_handles();
+        let target = self.watches.borrow().desired_handles();
         tracing::trace!(desired = ?target, "rebuilding watch handles");
 
         let to_remove: Vec<PathBuf> = self
@@ -530,13 +552,13 @@ fn resolve_user_watch(path: &Path, mode: WatchMode) -> Result<ResolvedWatch> {
         Ok(meta) => {
             if meta.is_dir() {
                 Ok(ResolvedWatch {
-                    primary: Some((path.to_path_buf(), mode.recursive_mode.is_recursive())),
+                    primary: Some(path.to_path_buf()),
                     needs_tracked_parent: is_track_path,
                 })
             } else if meta.is_file() {
                 let parent = path.parent().unwrap_or(path).to_path_buf();
                 Ok(ResolvedWatch {
-                    primary: Some((parent, mode.recursive_mode.is_recursive())),
+                    primary: Some(parent),
                     // For files we always have to watch the parent directory anyway,
                     // so the "tracked parent" rename-detection requirement is
                     // already covered by `primary`; no separate entry needed.
@@ -562,18 +584,6 @@ fn resolve_user_watch(path: &Path, mode: WatchMode) -> Result<ResolvedWatch> {
             }
         }
     }
-}
-
-/// Decide whether a consolidated OS-level watch on `target_path` must be opened
-/// with `bWatchSubtree=1`.
-fn compute_recursive_flag(
-    target_path: &Path,
-    resolved_watches: &HashMap<PathBuf, ResolvedWatch, FxBuildHasher>,
-) -> bool {
-    resolved_watches
-        .values()
-        .filter_map(|resolved| resolved.primary.as_ref())
-        .any(|(dir, is_rec)| (dir == target_path && *is_rec) || dir.starts_with(target_path))
 }
 
 fn stop_watch(ws: &WatchState) {
@@ -831,7 +841,12 @@ unsafe extern "system" fn handle_event(
 
     let mut watches = request.data.watches.borrow_mut();
     for path in remove_paths {
-        watches.expire_no_track(&path);
+        if watches
+            .get_mode(&path)
+            .is_some_and(|mode| mode.target_mode == TargetMode::NoTrack)
+        {
+            watches.remove(&path);
+        }
     }
 }
 
@@ -1049,6 +1064,7 @@ unsafe impl Sync for ReadDirectoryChangesWatcher {}
 
 #[cfg(test)]
 pub mod tests {
+    use super::{ResolvedWatch, WatchRequests};
     use crate::{
         Error, ErrorKind, ReadDirectoryChangesWatcher, RecursiveMode, TargetMode, WatchMode,
         Watcher, event::EventKind, test::*, windows::normalize_path_separators,
@@ -1061,6 +1077,45 @@ pub mod tests {
 
     fn watcher() -> (TestWatcher<ReadDirectoryChangesWatcher>, Receiver) {
         channel()
+    }
+
+    #[test]
+    fn shared_primary_and_tracked_parent_survive_individual_removals() {
+        let mut watches = WatchRequests::new();
+        let parent = PathBuf::from(r"C:\root");
+        let first = parent.join("first");
+        let second = parent.join("second");
+        let missing = parent.join("missing");
+        let mode = WatchMode::non_recursive();
+
+        for path in [&first, &second, &first] {
+            watches.insert(
+                path.clone(),
+                mode,
+                ResolvedWatch {
+                    primary: Some(parent.clone()),
+                    needs_tracked_parent: false,
+                },
+            );
+        }
+        watches.insert(
+            missing.clone(),
+            mode,
+            ResolvedWatch {
+                primary: None,
+                needs_tracked_parent: true,
+            },
+        );
+
+        assert!(watches.remove(&first));
+        assert_eq!(watches.desired_handles().get(&parent), Some(&true));
+        assert!(watches.remove(&second));
+        assert_eq!(watches.desired_handles().get(&parent), Some(&false));
+        assert!(watches.remove(&missing));
+        assert_eq!(
+            watches.desired_handles(),
+            std::collections::HashMap::default()
+        );
     }
 
     #[test]
@@ -1938,8 +1993,7 @@ pub mod tests {
     }
 
     /// Watching 10+ sibling subdirs collapses their OS-level watch into the
-    /// shared parent dir (the consolidation threshold defined on
-    /// [`ConsolidatingPathTrie`] is 10).
+    /// shared parent directory after reaching the sibling consolidation threshold.
     #[test]
     fn consolidate_many_siblings() {
         let tmpdir = testdir();

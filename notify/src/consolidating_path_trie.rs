@@ -325,14 +325,22 @@ impl ConsolidatingPathTrie {
 }
 
 /// Retains requested paths so a consolidated root can split after a watch is removed.
-#[cfg(any(test, all(target_os = "macos", not(feature = "macos_kqueue"))))]
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(target_os = "macos", not(feature = "macos_kqueue"))
+))]
 #[derive(Debug)]
 pub(crate) struct WatchPathTrie {
     // Each value counts logical watches requesting the same native path.
     trie: PathTrie<usize>,
 }
 
-#[cfg(any(test, all(target_os = "macos", not(feature = "macos_kqueue"))))]
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(target_os = "macos", not(feature = "macos_kqueue"))
+))]
 impl WatchPathTrie {
     pub(crate) fn new() -> Self {
         Self {
@@ -387,7 +395,11 @@ impl WatchPathTrie {
     }
 }
 
-#[cfg(any(test, all(target_os = "macos", not(feature = "macos_kqueue"))))]
+#[cfg(any(
+    test,
+    target_os = "windows",
+    all(target_os = "macos", not(feature = "macos_kqueue"))
+))]
 impl PathTrieNode<usize> {
     fn remove_request(&mut self, parts: &mut std::path::Iter<'_>) -> bool {
         if let Some(part) = parts.next() {
