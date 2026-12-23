@@ -78,7 +78,7 @@ mod data {
     use rustc_hash::FxBuildHasher;
     use std::{
         cell::RefCell,
-        collections::{BTreeMap, HashMap, hash_map::RandomState},
+        collections::{BTreeMap, HashMap, HashSet, hash_map::RandomState},
         fmt::{self, Debug},
         fs::{File, FileType, Metadata},
         hash::{BuildHasher, Hasher},
@@ -161,6 +161,8 @@ mod data {
 
     #[derive(Debug)]
     struct WatchHandlers {
+        recursive_paths: WatchPathTrie,
+        non_recursive_paths: HashSet<PathBuf, FxBuildHasher>,
         current: SingleWatchHandlerMap,
         next: SingleWatchHandlerMap,
         is_stale: bool,
@@ -169,33 +171,45 @@ mod data {
     impl WatchHandlers {
         fn new() -> Self {
             Self {
+                recursive_paths: WatchPathTrie::new(false),
+                non_recursive_paths: HashSet::default(),
                 current: HashMap::default(),
                 next: HashMap::default(),
                 is_stale: false,
             }
         }
 
-        /// Recalculate from `watches`.
-        fn recalculate(&mut self, watches: &BTreeMap<PathBuf, WatchMode>) {
+        fn add_path(&mut self, path: &Path, recursive: bool) {
+            if recursive {
+                self.recursive_paths.add(path);
+            } else {
+                self.non_recursive_paths.insert(path.to_owned());
+            }
+        }
+
+        fn remove_path(&mut self, path: &Path, recursive: bool) {
+            if recursive {
+                self.recursive_paths.remove(path);
+            } else {
+                self.non_recursive_paths.remove(path);
+            }
+        }
+
+        fn recalculate(&mut self) {
             self.next.clear();
             self.is_stale = true;
-
-            let mut trie = WatchPathTrie::new(false);
-            for (path, mode) in watches {
-                if mode.recursive_mode == crate::RecursiveMode::Recursive {
-                    trie.add(path);
-                }
-            }
-            // insert non-recursive watches that are not covered by recursive watches
-            for (path, mode) in watches {
-                if mode.recursive_mode != crate::RecursiveMode::Recursive {
-                    self.next.insert(path.clone(), false);
-                }
-            }
-            // insert recursive watches
-            for path in trie.roots(0) {
-                self.next.insert(path, true);
-            }
+            self.next.extend(
+                self.non_recursive_paths
+                    .iter()
+                    .cloned()
+                    .map(|path| (path, false)),
+            );
+            self.next.extend(
+                self.recursive_paths
+                    .roots(0)
+                    .into_iter()
+                    .map(|path| (path, true)),
+            );
         }
 
         fn use_handlers(&mut self) -> (&SingleWatchHandlerMap, Option<SingleWatchHandlerMap>) {
@@ -260,7 +274,7 @@ mod data {
                 } else {
                     path.clone()
                 };
-                self.watches.insert(path, mode);
+                self.insert_watch(path, mode);
                 self.watch_handlers.current.insert(root.clone(), recursive);
                 if metadata.is_dir() {
                     for (path, data) in Self::scan_path_data(
@@ -282,9 +296,24 @@ mod data {
                 return Ok(false);
             }
 
-            self.watches.insert(path, mode);
-            self.watch_handlers.recalculate(&self.watches);
+            self.insert_watch(path, mode);
+            self.watch_handlers.recalculate();
             Ok(true)
+        }
+
+        fn insert_watch(&mut self, path: PathBuf, mode: WatchMode) {
+            let recursive = mode.recursive_mode.is_recursive();
+            let previous = self
+                .watches
+                .get(&path)
+                .map(|mode| mode.recursive_mode.is_recursive());
+            if previous != Some(recursive) {
+                if let Some(previous) = previous {
+                    self.watch_handlers.remove_path(&path, previous);
+                }
+                self.watch_handlers.add_path(&path, recursive);
+            }
+            self.watches.insert(path, mode);
         }
 
         fn overlaps_watch(&self, path: &Path) -> bool {
@@ -309,22 +338,24 @@ mod data {
                     return Err(crate::Error::path_not_found().add_path(path));
                 }
 
-                self.watches.insert(path, mode);
+                self.insert_watch(path, mode);
             }
-            self.watch_handlers.recalculate(&self.watches);
+            self.watch_handlers.recalculate();
             Ok(())
         }
 
         pub fn remove_watch(&mut self, path: &Path) -> Result<()> {
-            if self.watches.remove(path).is_none() {
+            let Some(mode) = self.watches.remove(path) else {
                 // an ignored path is never watched, so unwatching it is not an error
                 return if self.ignore_filter.is_path_ignored(path) {
                     Ok(())
                 } else {
                     Err(Error::watch_not_found())
                 };
-            }
-            self.watch_handlers.recalculate(&self.watches);
+            };
+            self.watch_handlers
+                .remove_path(path, mode.recursive_mode.is_recursive());
+            self.watch_handlers.recalculate();
             Ok(())
         }
 
@@ -635,6 +666,46 @@ mod data {
             } else {
                 self.emit(Err(e));
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn scan_plan_retains_covered_recursive_paths() {
+            let dir = crate::test::testdir();
+            let root = dir.path().to_path_buf();
+            let child = root.join("child");
+            std::fs::create_dir(&child).expect("create child directory");
+            let mut data = WatchData::new(true, IgnoreFilter::default());
+            let builder = DataBuilder::new(|_| {}, false, None::<fn(crate::poll::ScanEvent)>);
+            let recursive = WatchMode::recursive();
+
+            assert!(
+                !data
+                    .add_watch(root.clone(), recursive, &builder)
+                    .expect("register independent root")
+            );
+            data.add_watch_multiple(vec![(child.clone(), recursive), (child.clone(), recursive)])
+                .expect("register covered child");
+            assert_eq!(
+                data.watch_handlers.use_handlers().0,
+                &SingleWatchHandlerMap::from_iter([(root.clone(), true)]),
+            );
+
+            data.remove_watch(&root).expect("remove covering root");
+            assert_eq!(
+                data.watch_handlers.use_handlers().0,
+                &SingleWatchHandlerMap::from_iter([(child.clone(), true)]),
+            );
+            data.add_watch(child.clone(), WatchMode::non_recursive(), &builder)
+                .expect("replace child mode");
+            assert_eq!(
+                data.watch_handlers.use_handlers().0,
+                &SingleWatchHandlerMap::from_iter([(child, false)]),
+            );
         }
     }
 }
