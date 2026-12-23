@@ -93,6 +93,7 @@ struct WatchRunLoop {
 
 // The caller uses Core Foundation's thread-safe run-loop signaling APIs. The
 // context is accessed only on the thread that owns the run loop.
+// https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/Multithreading/ThreadSafetySummary/ThreadSafetySummary.html
 unsafe impl Send for WatchRunLoop {}
 
 impl WatchRunLoop {
@@ -114,6 +115,7 @@ impl WatchRunLoop {
             cf::CFRunLoopSource::new(cf::kCFAllocatorDefault, 0, &raw mut source_context)
         }
         .ok_or_else(|| Error::generic("unable to create watch update source"))?;
+        // CFRunLoop::current() returns None only in OOM situations.
         let runloop = cf::CFRunLoop::current().unwrap();
         Ok(Self {
             runloop,
@@ -162,6 +164,7 @@ pub struct FsEventWatcher {
     runloop: Option<RunningStream>,
     watches: Watches,
     watch_changes: Vec<WatchChange>,
+    /// Whether a watch edit requires checking the native roots again.
     stream_paths_changed: bool,
     max_fsevent_paths: usize,
     ignore_filter: IgnoreFilter,
@@ -511,6 +514,7 @@ impl StreamContextInfo {
         if !watched || translated_event_count(flags, true) == 0 {
             return;
         }
+        // FSEvents cannot skip ignored paths, so drop their events here
         let kind = if flags.contains(StreamFlags::IS_DIR) {
             EntryKind::Dir
         } else if flags.intersects(StreamFlags::IS_FILE | StreamFlags::IS_SYMLINK) {
@@ -594,6 +598,7 @@ impl FsEventWatcher {
         self.sync_stream()
     }
 
+    /// Restart only when the stream's coverage changes, since restarts can drop events.
     fn sync_stream(&mut self) -> Result<()> {
         if self.stream_paths_changed {
             let paths = self.requested_paths.stream_paths(self.max_fsevent_paths);
@@ -737,6 +742,7 @@ impl FsEventWatcher {
             };
 
         let (update_tx, updates) = unbounded();
+        // Seed the new stream with the current watches before it can deliver events.
         let context = Box::new(StreamContextInfo {
             event_handler: Arc::clone(&self.event_handler),
             watches: RefCell::new(self.watches.clone()),
@@ -765,7 +771,8 @@ impl FsEventWatcher {
                 unsafe {
                     let mode = cf::kCFRunLoopDefaultMode.unwrap();
 
-                    // Both sources borrow the context until they are invalidated on this thread.
+                    // The FSEvents callback and watch update source both borrow the context.
+                    // The run-loop thread owns it until both sources are invalidated.
                     let watch_runloop = match WatchRunLoop::new(context_ptr) {
                         Ok(runloop) => runloop,
                         Err(error) => {
@@ -803,6 +810,7 @@ impl FsEventWatcher {
                     let source = watch_runloop.source.clone();
                     watch_runloop.runloop.add_source(Some(&source), Some(mode));
                     if rl_tx.send(Ok((watch_runloop, stream_paths))).is_ok() {
+                        // stop() calls CFRunLoopStop when replacing or dropping this stream.
                         cf::CFRunLoop::run();
                     }
                     source.invalidate();
@@ -810,6 +818,7 @@ impl FsEventWatcher {
                     stop_fsevent_stream(stream);
                 }
             })?;
+        // Wait for the worker to start the stream and send its run loop.
         let (watch_runloop, stream_paths) = rl_rx
             .recv()
             .map_err(|_| Error::generic("FSEvents thread stopped before starting the stream"))??;
