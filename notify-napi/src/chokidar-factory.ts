@@ -32,9 +32,24 @@ export interface NativeWatchEvent {
 const toArray = <T>(value: T | ReadonlyArray<T>): T[] =>
   Array.isArray(value) ? [...value] : [value as T]
 const normalize = (value: string): string => value.replaceAll(sep, '/')
+const rootKey = (path: string): string => process.platform === 'win32' ? path.toLowerCase() : path
 const contains = (root: string, path: string): boolean => {
   const local = relative(root, path)
   return local === '' || (local !== '..' && !local.startsWith(`..${sep}`) && !isAbsolute(local))
+}
+
+function* ancestors(path: string): IterableIterator<string> {
+  for (let parent = dirname(path); parent !== path; parent = dirname(path)) {
+    yield parent
+    path = parent
+  }
+}
+
+function hasAncestor(path: string, roots: ReadonlySet<string>): boolean {
+  for (const ancestor of ancestors(path)) {
+    if (roots.has(ancestor)) return true
+  }
+  return false
 }
 
 interface WatchPath {
@@ -96,6 +111,9 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
     private readonly paths = new Map<string, WatchPath>()
     private readonly excluded = new Map<string, WatchPath>()
     private readonly roots = new Set<string>()
+    private readonly candidateRoots = new Set<string>()
+    private readonly candidateAncestors = new Set<string>()
+    private rootsSynchronized = true
 
     constructor(options: WatcherOptions = {}) {
       super()
@@ -125,21 +143,28 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
         const negative = path.startsWith('!')
         return { negative, spec: this.watchPath(negative ? path.slice(1) : path) }
       })
-      const previous = new Map(this.paths)
-      for (const { negative, spec } of specs) {
-        if (!negative) this.paths.set(spec.key, spec)
-      }
-      try {
-        this.syncRoots()
-      } catch (error) {
-        this.paths.clear()
-        for (const [key, spec] of previous) this.paths.set(key, spec)
+      const single = specs.length === 1 ? specs[0] : undefined
+      if (!(single && !single.negative && this.tryAddPath(single.spec))) {
+        const previous = new Map<string, WatchPath | undefined>()
+        for (const { negative, spec } of specs) {
+          if (negative) continue
+          if (!previous.has(spec.key)) previous.set(spec.key, this.paths.get(spec.key))
+          this.paths.set(spec.key, spec)
+        }
         try {
           this.syncRoots()
-        } catch (restoreError) {
-          throw new AggregateError([error, restoreError], 'Could not restore previous watch roots')
+        } catch (error) {
+          for (const [key, spec] of previous) {
+            if (spec) this.paths.set(key, spec)
+            else this.paths.delete(key)
+          }
+          try {
+            this.syncRoots()
+          } catch (restoreError) {
+            throw new AggregateError([error, restoreError], 'Could not restore previous watch roots')
+          }
+          throw error
         }
-        throw error
       }
       for (const { negative, spec } of specs) {
         if (negative) {
@@ -198,6 +223,8 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
       this.paths.clear()
       this.excluded.clear()
       this.roots.clear()
+      this.candidateRoots.clear()
+      this.candidateAncestors.clear()
       this.removeAllListeners()
     }
 
@@ -249,20 +276,51 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
       }
     }
 
+    private indexRoot(key: string): void {
+      this.candidateRoots.add(key)
+      for (const ancestor of ancestors(key)) this.candidateAncestors.add(ancestor)
+    }
+
+    private tryAddPath(spec: WatchPath): boolean {
+      const key = rootKey(spec.root)
+      if (!this.rootsSynchronized || this.paths.has(spec.key) || this.candidateRoots.has(key)) {
+        return false
+      }
+
+      if (!hasAncestor(key, this.candidateRoots)) {
+        if (this.candidateAncestors.has(key)) return false
+        this.watcher.add(spec.root)
+        this.roots.add(spec.root)
+      }
+      this.paths.set(spec.key, spec)
+      this.indexRoot(key)
+      return true
+    }
+
     private syncRoots(): void {
-      const candidates = [...new Set([...this.paths.values()].map((spec) => spec.root))]
-      const roots = candidates.filter((root) => !candidates.some(
-        (other) => other !== root && contains(other, root),
-      ))
+      this.rootsSynchronized = false
+      this.candidateRoots.clear()
+      this.candidateAncestors.clear()
+      const candidates = new Set([...this.paths.values()].map((spec) => spec.root))
+      const aliases = new Set<string>()
+      for (const root of candidates) {
+        const key = rootKey(root)
+        if (this.candidateRoots.has(key)) aliases.add(key)
+        this.indexRoot(key)
+      }
+      const roots = new Set([...candidates].filter((root) => {
+        const key = rootKey(root)
+        return !aliases.has(key) && !hasAncestor(key, this.candidateRoots)
+      }))
       const removed: string[] = []
       for (const root of this.roots) {
-        if (!roots.includes(root)) {
+        if (!roots.has(root)) {
           this.watcher.remove(root)
           this.roots.delete(root)
           removed.push(root)
         }
       }
-      const added = roots.filter((root) => !this.roots.has(root))
+      const added = [...roots].filter((root) => !this.roots.has(root))
       if (added.length > 0) {
         try {
           this.watcher.add(added)
@@ -282,8 +340,15 @@ export function createChokidarApi(binding: NotifyBindings): ChokidarApi {
       }
       // Native remove() leaves an exclusion. Clear it when a broader root
       // replaces the removed root; add() reuses that broader native watch.
-      const reincluded = removed.filter((root) => roots.some((parent) => contains(parent, root)))
-      if (reincluded.length > 0) this.watcher.add(reincluded)
+      if (removed.length > 0) {
+        const rootKeys = new Set([...roots].map(rootKey))
+        const reincluded = removed.filter((root) => {
+          const key = rootKey(root)
+          return rootKeys.has(key) || hasAncestor(key, rootKeys)
+        })
+        if (reincluded.length > 0) this.watcher.add(reincluded)
+      }
+      this.rootsSynchronized = true
     }
 
     private includes(path: string): boolean {

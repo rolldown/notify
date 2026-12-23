@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Event sent for registered handlers on initial directory scans
@@ -78,11 +78,12 @@ mod data {
     use rustc_hash::FxBuildHasher;
     use std::{
         cell::RefCell,
-        collections::{HashMap, hash_map::RandomState},
+        collections::{BTreeMap, HashMap, hash_map::RandomState},
         fmt::{self, Debug},
         fs::{File, FileType, Metadata},
         hash::{BuildHasher, Hasher},
         io::{self, Read},
+        ops::Bound::{Included, Unbounded},
         path::{Path, PathBuf},
         time::{Instant, SystemTime},
     };
@@ -139,6 +140,12 @@ mod data {
         fn build_path_data(&self, meta_path: &MetaPath) -> PathData {
             PathData::new(self, meta_path)
         }
+
+        fn emit_initial_scan(&self, path: PathBuf) {
+            if let Some(ref emitter) = self.scan_emitter {
+                emitter.borrow_mut().handle_event(Ok(path));
+            }
+        }
     }
 
     impl Debug for DataBuilder {
@@ -169,7 +176,7 @@ mod data {
         }
 
         /// Recalculate from `watches`.
-        fn recalculate(&mut self, watches: &HashMap<PathBuf, WatchMode, FxBuildHasher>) {
+        fn recalculate(&mut self, watches: &BTreeMap<PathBuf, WatchMode>) {
             self.next.clear();
             self.is_stale = true;
 
@@ -209,7 +216,7 @@ mod data {
         ignore_filter: IgnoreFilter,
 
         // current status part.
-        watches: HashMap<PathBuf, WatchMode, FxBuildHasher>,
+        watches: BTreeMap<PathBuf, WatchMode>,
         watch_handlers: WatchHandlers,
         all_path_data: HashMap<PathBuf, PathData, FxBuildHasher>,
     }
@@ -220,24 +227,76 @@ mod data {
             Self {
                 follow_symlinks,
                 ignore_filter,
-                watches: HashMap::default(),
+                watches: BTreeMap::new(),
                 watch_handlers: WatchHandlers::new(),
                 all_path_data: HashMap::default(),
             }
         }
 
-        pub fn add_watch(&mut self, path: PathBuf, mode: WatchMode) -> Result<()> {
+        /// Returns whether registration needs a full rescan to establish its baseline.
+        pub fn add_watch(
+            &mut self,
+            path: PathBuf,
+            mode: WatchMode,
+            data_builder: &DataBuilder,
+        ) -> Result<bool> {
             // an ignored path is not watched
             if self.ignore_filter.is_path_ignored(&path) {
-                return Ok(());
+                return Ok(false);
             }
             if mode.target_mode == crate::TargetMode::NoTrack && !path.exists() {
                 return Err(crate::Error::path_not_found().add_path(path));
             }
 
+            if !self.watch_handlers.is_stale
+                && path.is_absolute()
+                && !self.overlaps_watch(&path)
+                && let Ok(metadata) = path.symlink_metadata()
+                && (metadata.is_file() || metadata.is_dir())
+            {
+                let recursive = mode.recursive_mode.is_recursive();
+                let root = if recursive {
+                    path.components().collect()
+                } else {
+                    path.clone()
+                };
+                self.watches.insert(path, mode);
+                self.watch_handlers.current.insert(root.clone(), recursive);
+                if metadata.is_dir() {
+                    for (path, data) in Self::scan_path_data(
+                        data_builder,
+                        std::iter::once((root.as_path(), recursive)),
+                        self.follow_symlinks,
+                        &self.ignore_filter,
+                    ) {
+                        self.all_path_data.insert(path.clone(), data);
+                        data_builder.emit_initial_scan(path);
+                    }
+                } else {
+                    let meta_path = MetaPath::from_parts_unchecked(root, metadata);
+                    let data = data_builder.build_path_data(&meta_path);
+                    let root = meta_path.into_path();
+                    self.all_path_data.insert(root.clone(), data);
+                    data_builder.emit_initial_scan(root);
+                }
+                return Ok(false);
+            }
+
             self.watches.insert(path, mode);
             self.watch_handlers.recalculate(&self.watches);
-            Ok(())
+            Ok(true)
+        }
+
+        fn overlaps_watch(&self, path: &Path) -> bool {
+            // A path sorts just before its descendants, so one range entry suffices.
+            path.ancestors()
+                .skip(1)
+                .any(|ancestor| self.watches.contains_key(ancestor))
+                || self
+                    .watches
+                    .range::<Path, _>((Included(path), Unbounded))
+                    .next()
+                    .is_some_and(|(candidate, _)| candidate.starts_with(path))
         }
 
         pub fn add_watch_multiple(&mut self, paths: Vec<(PathBuf, WatchMode)>) -> Result<()> {
@@ -278,9 +337,12 @@ mod data {
             let (watch_handlers, old_watch_handlers) = self.watch_handlers.use_handlers();
 
             // scan current filesystem.
-            for (path, new_path_data) in Self::scan_all_path_data(
+            tracing::trace!("rescanning");
+            for (path, new_path_data) in Self::scan_path_data(
                 data_builder,
-                watch_handlers,
+                watch_handlers
+                    .iter()
+                    .map(|(path, &recursive)| (path.as_path(), recursive)),
                 self.follow_symlinks,
                 &self.ignore_filter,
             ) {
@@ -306,10 +368,7 @@ mod data {
                             })
                     });
                 if is_initial {
-                    // emit initial scans
-                    if let Some(ref emitter) = data_builder.scan_emitter {
-                        emitter.borrow_mut().handle_event(Ok(path.clone()));
-                    }
+                    data_builder.emit_initial_scan(path);
                 } else if let Some(event_kind) = event_kind {
                     let event = Event::new(event_kind).add_path(path);
                     data_builder.emitter.emit_ok(event);
@@ -335,20 +394,18 @@ mod data {
             }
         }
 
-        /// Get all `PathData` by given configuration.
+        /// Scan the supplied watch roots using the configured traversal rules.
         ///
         /// # Side Effect
         ///
         /// This function may emit some IO Error events by `data_builder.emitter`.
-        fn scan_all_path_data(
-            data_builder: &DataBuilder,
-            watch_handlers: &HashMap<PathBuf, /* recursive */ bool, FxBuildHasher>,
+        fn scan_path_data<'a>(
+            data_builder: &'a DataBuilder,
+            roots: impl Iterator<Item = (&'a Path, bool)>,
             follow_symlinks: bool,
-            ignore_filter: &IgnoreFilter,
+            ignore_filter: &'a IgnoreFilter,
         ) -> impl Iterator<Item = (PathBuf, PathData)> {
-            tracing::trace!("rescanning");
-
-            watch_handlers.iter().flat_map(move |(path, is_recursive)| {
+            roots.flat_map(move |(path, is_recursive)| {
                 tracing::trace!(?path, is_recursive, "scanning watch handler");
 
                 // WalkDir return only one entry if root is a file (not a folder),
@@ -359,7 +416,7 @@ mod data {
                     .walk(
                         WalkDir::new(path)
                             .follow_links(follow_symlinks)
-                            .max_depth(if *is_recursive { usize::MAX } else { 1 }),
+                            .max_depth(if is_recursive { usize::MAX } else { 1 }),
                     )
                     .filter_map(|entry_res| match entry_res {
                         Ok(entry) => Some(entry),
@@ -726,10 +783,15 @@ impl PollWatcher {
             .spawn(move || {
                 let mut watch_data = WatchData::new(follow_symlinks, ignore_filter);
                 let mut pending_add: Option<(Sender<Result<()>>, Result<()>)> = None;
+                let mut scan = true;
+                let mut last_scan = Instant::now();
 
                 loop {
-                    data_builder.update_timestamp();
-                    watch_data.rescan(&data_builder);
+                    if scan || delay.is_some_and(|delay| last_scan.elapsed() >= delay) {
+                        data_builder.update_timestamp();
+                        watch_data.rescan(&data_builder);
+                        last_scan = Instant::now();
+                    }
                     // Establish the baseline before returning from watch registration.
                     if let Some((tx, result)) = pending_add.take()
                         && let Err(e) = tx.send(result)
@@ -739,16 +801,21 @@ impl PollWatcher {
 
                     // TODO: v7.0 use delay - (Instant::now().saturating_duration_since(start))
                     let result = if let Some(delay) = delay {
-                        rx.recv_timeout(delay).or_else(|e| match e {
-                            mpsc::RecvTimeoutError::Timeout => Ok(EventLoopMsg::Poll),
-                            mpsc::RecvTimeoutError::Disconnected => Err(mpsc::RecvError),
-                        })
+                        rx.recv_timeout(delay.saturating_sub(last_scan.elapsed()))
+                            .or_else(|e| match e {
+                                mpsc::RecvTimeoutError::Timeout => Ok(EventLoopMsg::Poll),
+                                mpsc::RecvTimeoutError::Disconnected => Err(mpsc::RecvError),
+                            })
                     } else {
                         rx.recv()
                     };
+                    scan = true;
                     match result {
                         Ok(EventLoopMsg::AddWatch(path, mode, resp_tx)) => {
-                            pending_add = Some((resp_tx, watch_data.add_watch(path, mode)));
+                            data_builder.update_timestamp();
+                            let result = watch_data.add_watch(path, mode, &data_builder);
+                            scan = !matches!(result, Ok(false));
+                            pending_add = Some((resp_tx, result.map(|_| ())));
                         }
                         Ok(EventLoopMsg::AddWatchMultiple(paths, resp_tx)) => {
                             pending_add = Some((resp_tx, watch_data.add_watch_multiple(paths)));
@@ -954,6 +1021,90 @@ mod tests {
                 .expect("watch response")
                 .expect("watch registered");
         }
+    }
+
+    #[test]
+    fn independent_file_registration_only_establishes_its_own_baseline() {
+        assert_independent_registration_baseline(None);
+    }
+
+    #[test]
+    fn independent_recursive_registration_only_establishes_its_own_baseline() {
+        assert_independent_registration_baseline(Some(WatchMode::recursive()));
+    }
+
+    #[test]
+    fn independent_non_recursive_registration_only_establishes_its_own_baseline() {
+        assert_independent_registration_baseline(Some(WatchMode::non_recursive()));
+    }
+
+    fn assert_independent_registration_baseline(mode: Option<WatchMode>) {
+        let tmpdir = testdir();
+        let first = tmpdir.path().join("first");
+        let second_root = tmpdir.path().join("second");
+        let second = if let Some(mode) = mode {
+            let file = if mode.recursive_mode.is_recursive() {
+                second_root.join("nested").join("file")
+            } else {
+                second_root.join("file")
+            };
+            std::fs::create_dir_all(file.parent().expect("file parent"))
+                .expect("create watched directory");
+            file
+        } else {
+            second_root.clone()
+        };
+        std::fs::write(&first, "initial").expect("write first file");
+        std::fs::write(&second, "initial").expect("write second file");
+
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        let (scans_tx, scans_rx) = std::sync::mpsc::channel();
+        let mut watcher = PollWatcher::with_initial_scan(
+            events_tx,
+            crate::Config::default()
+                .with_compare_contents(true)
+                .with_manual_polling(),
+            scans_tx,
+        )
+        .expect("create watcher");
+
+        watcher
+            .watch(&first, WatchMode::recursive())
+            .expect("watch first file");
+        std::fs::write(&first, "changed").expect("change first file");
+        watcher
+            .watch(&second_root, mode.unwrap_or_else(WatchMode::recursive))
+            .expect("watch second root");
+        assert!(
+            events_rx.try_recv().is_err(),
+            "registration rescanned the first file"
+        );
+        let initial_scans = scans_rx
+            .try_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .expect("initial scans");
+        let mut expected_scans = second
+            .ancestors()
+            .take_while(|path| path.starts_with(&second_root))
+            .map(std::path::Path::to_path_buf)
+            .collect::<Vec<_>>();
+        expected_scans.push(first.clone());
+        expected_scans.reverse();
+        assert_eq!(initial_scans, expected_scans);
+
+        std::fs::write(&second, "changed").expect("change second file");
+        watcher.poll().expect("poll changes");
+        watcher.wait_next_scan().expect("wait for changes");
+        let mut changed = events_rx
+            .try_iter()
+            .flat_map(|event| {
+                let event = event.expect("change event");
+                assert!(matches!(event.kind, EventKind::Modify(_)));
+                event.paths
+            })
+            .collect::<Vec<_>>();
+        changed.sort();
+        assert_eq!(changed, [first, second]);
     }
 
     #[test]
