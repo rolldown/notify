@@ -572,7 +572,7 @@ impl FsEventWatcher {
     ) -> Self {
         FsEventWatcher {
             stream_paths: HashSet::default(),
-            requested_paths: WatchPathTrie::new(),
+            requested_paths: WatchPathTrie::new(true),
             since_when: fs::kFSEventStreamEventIdSinceNow,
             latency: 0.0,
             flags: fs::kFSEventStreamCreateFlagFileEvents
