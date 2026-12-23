@@ -105,7 +105,7 @@ impl WatchRequests {
     fn new() -> Self {
         Self {
             watches: HashMap::default(),
-            primary_paths: WatchPathTrie::new(),
+            primary_paths: WatchPathTrie::new(true),
             tracked_parents: HashMap::default(),
         }
     }

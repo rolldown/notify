@@ -72,7 +72,7 @@ use data::DataBuilder;
 mod data {
     use crate::{
         Error, EventHandler, IgnoreFilter, Result, WatchMode,
-        consolidating_path_trie::ConsolidatingPathTrie,
+        consolidating_path_trie::WatchPathTrie,
         event::{CreateKind, DataChange, Event, EventKind, MetadataKind, ModifyKind, RemoveKind},
     };
     use rustc_hash::FxBuildHasher;
@@ -180,10 +180,10 @@ mod data {
             self.next.clear();
             self.is_stale = true;
 
-            let mut trie = ConsolidatingPathTrie::new(false, 0);
+            let mut trie = WatchPathTrie::new(false);
             for (path, mode) in watches {
                 if mode.recursive_mode == crate::RecursiveMode::Recursive {
-                    trie.insert(path);
+                    trie.add(path);
                 }
             }
             // insert non-recursive watches that are not covered by recursive watches
@@ -193,7 +193,7 @@ mod data {
                 }
             }
             // insert recursive watches
-            for path in trie.values() {
+            for path in trie.roots(0) {
                 self.next.insert(path, true);
             }
         }
