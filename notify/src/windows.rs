@@ -90,10 +90,82 @@ struct ResolvedWatch {
     needs_tracked_parent: bool,
 }
 
+#[derive(Default)]
+struct WatchRequests {
+    watches: HashMap<PathBuf, WatchMode, FxBuildHasher>,
+    resolved_watches: HashMap<PathBuf, ResolvedWatch, FxBuildHasher>,
+}
+
+impl WatchRequests {
+    fn get_mode(&self, path: &Path) -> Option<WatchMode> {
+        self.watches.get(path).copied()
+    }
+
+    fn insert(&mut self, path: PathBuf, mode: WatchMode, resolved: ResolvedWatch) {
+        self.watches.insert(path.clone(), mode);
+        self.resolved_watches.insert(path, resolved);
+    }
+
+    fn remove(&mut self, path: &Path) -> bool {
+        let removed = self.watches.remove(path).is_some();
+        self.resolved_watches.remove(path);
+        removed
+    }
+
+    fn expire_no_track(&mut self, path: &Path) {
+        if self
+            .get_mode(path)
+            .is_some_and(|mode| mode.target_mode == TargetMode::NoTrack)
+        {
+            self.watches.remove(path);
+        }
+    }
+
+    fn desired_handles(&mut self) -> HashMap<PathBuf, bool, FxBuildHasher> {
+        // The callback can expire a NoTrack watch before handles are reconciled.
+        self.resolved_watches
+            .retain(|path, _| self.watches.contains_key(path));
+
+        // Build `target`: the desired set of OS-level dirs to watch and their
+        // recursive flags. It is the consolidated primary dir requests, plus a
+        // non-recursive watch on the tracked parent of any watch that needs one.
+        let mut trie = ConsolidatingPathTrie::new(true, 0);
+        for resolved in self.resolved_watches.values() {
+            if let Some((dir, _)) = &resolved.primary {
+                trie.insert(dir);
+            }
+        }
+        let mut target: HashMap<PathBuf, bool, FxBuildHasher> = trie
+            .values()
+            .into_iter()
+            .map(|p| {
+                let recursive = compute_recursive_flag(&p, &self.resolved_watches);
+                (p, recursive)
+            })
+            .collect();
+        for (path, resolved) in &self.resolved_watches {
+            if resolved.needs_tracked_parent
+                && let Some(parent) = path.parent()
+                && !target.contains_key(parent)
+            {
+                target.insert(parent.to_path_buf(), false);
+            }
+        }
+        target
+    }
+
+    fn covers_event(&self, path: &Path) -> bool {
+        path.ancestors().enumerate().any(|(depth, ancestor)| {
+            self.get_mode(ancestor)
+                .is_some_and(|mode| depth <= 1 || mode.recursive_mode.is_recursive())
+        })
+    }
+}
+
 #[derive(Clone)]
 struct ReadData {
     dir: PathBuf, // directory that is being watched
-    watches: Rc<RefCell<HashMap<PathBuf, WatchMode, FxBuildHasher>>>,
+    watches: Rc<RefCell<WatchRequests>>,
     complete_sem: HANDLE,
     is_recursive: bool,
     ignore_filter: IgnoreFilter,
@@ -144,12 +216,7 @@ struct ReadDirectoryChangesServer {
     rx: Receiver<Action>,
     event_handler: Arc<Mutex<dyn EventHandler>>,
     cmd_tx: Sender<Result<PathBuf>>,
-    /// The raw watch request registered by the user, keyed by user path.
-    watches: Rc<RefCell<HashMap<PathBuf, WatchMode, FxBuildHasher>>>,
-    /// Resolved OS-level coverage for each entry in `watches`, keyed by the
-    /// same user path. Resolution needs a `metadata()` call, so it is cached
-    /// here rather than recomputed on every rebuild.
-    resolved_watches: HashMap<PathBuf, ResolvedWatch, FxBuildHasher>,
+    watches: Rc<RefCell<WatchRequests>>,
     watch_handles: HashMap<PathBuf, (WatchState, /* is_recursive */ bool), FxBuildHasher>,
     wakeup_sem: HANDLE,
     ignore_filter: IgnoreFilter,
@@ -176,8 +243,7 @@ impl ReadDirectoryChangesServer {
                         rx: action_rx,
                         event_handler,
                         cmd_tx,
-                        watches: Rc::new(RefCell::new(HashMap::default())),
-                        resolved_watches: HashMap::default(),
+                        watches: Rc::new(RefCell::new(WatchRequests::default())),
                         watch_handles: HashMap::default(),
                         wakeup_sem,
                         ignore_filter,
@@ -256,8 +322,7 @@ impl ReadDirectoryChangesServer {
 
     /// Register a single user watch: merge `mode` with any existing entry for
     /// `path` (so repeated watches of the same path only ever upgrade
-    /// coverage), resolve it, and record both the raw request in `watches` and
-    /// the resolved coverage in `resolved_watches`.
+    /// coverage), resolve it, and update the requested handle paths.
     ///
     /// Watch handles are left untouched; the caller drives `rebuild_watch_handles`.
     fn add_watch_internal(&mut self, path: PathBuf, mode: WatchMode) -> Result<()> {
@@ -266,17 +331,15 @@ impl ReadDirectoryChangesServer {
             return Ok(());
         }
 
-        let merged = match self.watches.borrow().get(&path) {
-            Some(existing) => {
-                let mut merged = *existing;
+        let merged = match self.watches.borrow().get_mode(&path) {
+            Some(mut merged) => {
                 merged.upgrade_with(mode);
                 merged
             }
             None => mode,
         };
         let resolved = resolve_user_watch(&path, merged)?;
-        self.watches.borrow_mut().insert(path.clone(), merged);
-        self.resolved_watches.insert(path, resolved);
+        self.watches.borrow_mut().insert(path, merged, resolved);
         Ok(())
     }
 
@@ -311,40 +374,7 @@ impl ReadDirectoryChangesServer {
     /// Converge the open OS-level watch handles with the current set of user
     /// watches.
     fn rebuild_watch_handles(&mut self) -> Result<()> {
-        // Drop resolved entries whose user watch is gone.
-        // This is needed because the event thread can remove a `NoTrack` entry
-        // from it directly (see `handle_event`) without touching `resolved_watches`.
-        {
-            let watches = self.watches.borrow();
-            self.resolved_watches
-                .retain(|path, _| watches.contains_key(path));
-        }
-
-        // Build `target`: the desired set of OS-level dirs to watch and their
-        // recursive flags. It is the consolidated primary dir requests, plus a
-        // non-recursive watch on the tracked parent of any watch that needs one.
-        let mut trie = ConsolidatingPathTrie::new(true, 0);
-        for resolved in self.resolved_watches.values() {
-            if let Some((dir, _)) = &resolved.primary {
-                trie.insert(dir);
-            }
-        }
-        let mut target: HashMap<PathBuf, bool, FxBuildHasher> = trie
-            .values()
-            .into_iter()
-            .map(|p| {
-                let recursive = compute_recursive_flag(&p, &self.resolved_watches);
-                (p, recursive)
-            })
-            .collect();
-        for (path, resolved) in &self.resolved_watches {
-            if resolved.needs_tracked_parent
-                && let Some(parent) = path.parent()
-                && !target.contains_key(parent)
-            {
-                target.insert(parent.to_path_buf(), false);
-            }
-        }
+        let target = self.watches.borrow_mut().desired_handles();
         tracing::trace!(desired = ?target, "rebuilding watch handles");
 
         let to_remove: Vec<PathBuf> = self
@@ -458,13 +488,10 @@ impl ReadDirectoryChangesServer {
         Ok(())
     }
 
-    /// Remove a single user watch from `watches` and `resolved_watches`,
-    /// returning whether an entry was present. Watch handles are left
-    /// untouched; the caller drives `rebuild_watch_handles`.
+    /// Remove a single user watch and its requested paths. The caller drives
+    /// `rebuild_watch_handles` after updating the requests.
     fn remove_watch_internal(&mut self, path: &Path) -> bool {
-        let removed = self.watches.borrow_mut().remove(path).is_some();
-        self.resolved_watches.remove(path);
-        removed
+        self.watches.borrow_mut().remove(path)
     }
 
     #[tracing::instrument(level = "trace", skip(self))]
@@ -547,19 +574,6 @@ fn compute_recursive_flag(
         .values()
         .filter_map(|resolved| resolved.primary.as_ref())
         .any(|(dir, is_rec)| (dir == target_path && *is_rec) || dir.starts_with(target_path))
-}
-
-/// Returns `true` if an event on `event_path` is covered by some user-registered
-/// watch.
-fn is_event_covered(
-    watches: &HashMap<PathBuf, WatchMode, FxBuildHasher>,
-    event_path: &Path,
-) -> bool {
-    event_path.ancestors().enumerate().any(|(depth, ancestor)| {
-        watches
-            .get(ancestor)
-            .is_some_and(|mode| depth <= 1 || mode.recursive_mode.is_recursive())
-    })
 }
 
 fn stop_watch(ws: &WatchState) {
@@ -686,7 +700,7 @@ unsafe extern "system" fn handle_event(
                     .data
                     .watches
                     .borrow()
-                    .get(&dir)
+                    .get_mode(&dir)
                     .is_some_and(|mode| mode.target_mode == TargetMode::NoTrack)
                 {
                     let ev = Event::new(EventKind::Remove(RemoveKind::Any)).add_path(dir);
@@ -753,7 +767,7 @@ unsafe extern "system" fn handle_event(
 
         // ReadDirectoryChangesW cannot skip ignored paths, so drop their events here. It does not
         // say whether the path is a directory.
-        let skip = !is_event_covered(&request.data.watches.borrow(), &path)
+        let skip = !request.data.watches.borrow().covers_event(&path)
             || request
                 .data
                 .ignore_filter
@@ -815,18 +829,9 @@ unsafe extern "system" fn handle_event(
         "processing ReadDirectoryChangesW watch changes",
     );
 
+    let mut watches = request.data.watches.borrow_mut();
     for path in remove_paths {
-        let is_no_track = {
-            request
-                .data
-                .watches
-                .borrow()
-                .get(&path)
-                .is_some_and(|mode| mode.target_mode == TargetMode::NoTrack)
-        };
-        if is_no_track {
-            request.data.watches.borrow_mut().remove(&path);
-        }
+        watches.expire_no_track(&path);
     }
 }
 

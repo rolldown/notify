@@ -327,13 +327,13 @@ impl ConsolidatingPathTrie {
 /// Retains requested paths so a consolidated root can split after a watch is removed.
 #[cfg(any(test, all(target_os = "macos", not(feature = "macos_kqueue"))))]
 #[derive(Debug)]
-pub(crate) struct FseventPathTrie {
+pub(crate) struct WatchPathTrie {
     // Each value counts logical watches requesting the same native path.
     trie: PathTrie<usize>,
 }
 
 #[cfg(any(test, all(target_os = "macos", not(feature = "macos_kqueue"))))]
-impl FseventPathTrie {
+impl WatchPathTrie {
     pub(crate) fn new() -> Self {
         Self {
             trie: PathTrie::new(),
@@ -349,14 +349,14 @@ impl FseventPathTrie {
         self.trie.root.remove_request(&mut path.iter())
     }
 
-    pub(crate) fn stream_paths(&self, max_paths: usize) -> Vec<PathBuf> {
+    pub(crate) fn roots(&self, max_paths: usize) -> Vec<PathBuf> {
         let root = &self.trie.root;
         if root.value.is_none() && root.children.is_empty() {
             return Vec::new();
         }
 
         let mut paths = Vec::new();
-        root.collect_stream_paths(self.depth_limit(max_paths), &mut PathBuf::new(), &mut paths);
+        root.collect_roots(self.depth_limit(max_paths), &mut PathBuf::new(), &mut paths);
         paths
     }
 
@@ -365,7 +365,7 @@ impl FseventPathTrie {
             return usize::MAX;
         }
         let root = &self.trie.root;
-        let min_depth = root.min_consolidation_depth(PathTrieNode::is_stream_root);
+        let min_depth = root.min_consolidation_depth(PathTrieNode::is_watch_root);
         let mut level = vec![root];
         let mut next_level = Vec::new();
         let mut count = 1;
@@ -373,7 +373,7 @@ impl FseventPathTrie {
         // Expand one level at a time. If an expansion exceeds the budget, keep
         // the current depth unless the first divergence needs to be protected.
         while !level.is_empty() {
-            for node in level.drain(..).filter(|node| !node.is_stream_root()) {
+            for node in level.drain(..).filter(|node| !node.is_watch_root()) {
                 count += node.children.len() - 1;
                 if depth >= min_depth && count > max_paths {
                     return depth;
@@ -410,25 +410,22 @@ impl PathTrieNode<usize> {
         }
     }
 
-    fn is_stream_root(&self) -> bool {
+    fn is_watch_root(&self) -> bool {
         // A direct child stream root can trigger sibling consolidation. A
         // directory that only leads to deeper roots does not trigger it.
         self.value.is_some()
             || (self.children.len() >= ConsolidatingPathTrie::CHILDREN_CONSOLIDATION_THRESHOLD
-                && self
-                    .children
-                    .iter()
-                    .any(|(_, child)| child.is_stream_root()))
+                && self.children.iter().any(|(_, child)| child.is_watch_root()))
     }
 
-    fn collect_stream_paths(&self, depth: usize, path: &mut PathBuf, paths: &mut Vec<PathBuf>) {
-        if depth == 0 || self.is_stream_root() {
+    fn collect_roots(&self, depth: usize, path: &mut PathBuf, paths: &mut Vec<PathBuf>) {
+        if depth == 0 || self.is_watch_root() {
             paths.push(path.clone());
             return;
         }
         for (name, child) in &self.children {
             path.push(name);
-            child.collect_stream_paths(depth - 1, path, paths);
+            child.collect_roots(depth - 1, path, paths);
             path.pop();
         }
     }
@@ -440,7 +437,7 @@ mod tests {
 
     #[test]
     fn fsevent_paths_retain_shared_and_covered_requests() {
-        let mut trie = FseventPathTrie::new();
+        let mut trie = WatchPathTrie::new();
         let parent = Path::new("/root/parent");
         let child = Path::new("/root/parent/child");
         trie.add(parent);
@@ -448,16 +445,16 @@ mod tests {
         trie.add(child);
 
         assert!(!trie.remove(parent));
-        assert_eq!(trie.stream_paths(128), [parent]);
+        assert_eq!(trie.roots(128), [parent]);
         assert!(trie.remove(parent));
-        assert_eq!(trie.stream_paths(128), [child]);
+        assert_eq!(trie.roots(128), [child]);
         assert!(trie.remove(child));
-        assert_eq!(trie.stream_paths(128), Vec::<PathBuf>::new());
+        assert_eq!(trie.roots(128), Vec::<PathBuf>::new());
     }
 
     #[test]
     fn fsevent_paths_split_sibling_consolidation_after_removals() {
-        let mut trie = FseventPathTrie::new();
+        let mut trie = WatchPathTrie::new();
         let parent = Path::new("/root/parent");
         let threshold = ConsolidatingPathTrie::CHILDREN_CONSOLIDATION_THRESHOLD;
         let children: Vec<_> = (0..=threshold)
@@ -466,28 +463,28 @@ mod tests {
         for child in &children[..threshold] {
             trie.add(child);
         }
-        assert_eq!(trie.stream_paths(128), [parent]);
+        assert_eq!(trie.roots(128), [parent]);
 
         trie.add(&children[threshold]);
         assert!(trie.remove(&children[0]));
-        assert_eq!(trie.stream_paths(128), [parent]);
+        assert_eq!(trie.roots(128), [parent]);
         assert!(trie.remove(&children[1]));
-        assert_eq!(trie.stream_paths(128), children[2..]);
+        assert_eq!(trie.roots(128), children[2..]);
     }
 
     #[test]
     fn fsevent_paths_preserve_the_first_divergence_when_limiting_roots() {
-        let mut trie = FseventPathTrie::new();
+        let mut trie = WatchPathTrie::new();
         let paths = ["/a/x/y1", "/a/x/y2", "/b/z/w1", "/b/z/w2"].map(Path::new);
         for path in paths {
             trie.add(path);
         }
-        assert_eq!(trie.stream_paths(4), paths);
-        assert_eq!(trie.stream_paths(2), [Path::new("/a/x"), Path::new("/b/z")]);
-        assert_eq!(trie.stream_paths(1), [Path::new("/a"), Path::new("/b")]);
+        assert_eq!(trie.roots(4), paths);
+        assert_eq!(trie.roots(2), [Path::new("/a/x"), Path::new("/b/z")]);
+        assert_eq!(trie.roots(1), [Path::new("/a"), Path::new("/b")]);
 
         assert!(trie.remove(paths[0]));
-        assert_eq!(trie.stream_paths(3), paths[1..]);
+        assert_eq!(trie.roots(3), paths[1..]);
     }
 
     #[test]
