@@ -14,7 +14,7 @@
 
 #![allow(non_upper_case_globals, dead_code)]
 
-use crate::consolidating_path_trie::FseventPathTrie;
+use crate::consolidating_path_trie::WatchPathTrie;
 use crate::filter::{EntryKind, IgnoreFilter};
 use crate::{
     Config, Error, ErrorKind, EventHandler, PathsMut, Result, Sender, WatchMode, Watcher, unbounded,
@@ -156,7 +156,7 @@ impl RunningStream {
 /// FSEvents-based `Watcher` implementation
 pub struct FsEventWatcher {
     stream_paths: HashSet<PathBuf, FxBuildHasher>,
-    requested_paths: FseventPathTrie,
+    requested_paths: WatchPathTrie,
     since_when: fs::FSEventStreamEventId,
     latency: cf::CFTimeInterval,
     flags: fs::FSEventStreamCreateFlags,
@@ -572,7 +572,7 @@ impl FsEventWatcher {
     ) -> Self {
         FsEventWatcher {
             stream_paths: HashSet::default(),
-            requested_paths: FseventPathTrie::new(),
+            requested_paths: WatchPathTrie::new(),
             since_when: fs::kFSEventStreamEventIdSinceNow,
             latency: 0.0,
             flags: fs::kFSEventStreamCreateFlagFileEvents
@@ -601,7 +601,7 @@ impl FsEventWatcher {
     /// Restart only when the stream's coverage changes, since restarts can drop events.
     fn sync_stream(&mut self) -> Result<()> {
         if self.stream_paths_changed {
-            let paths = self.requested_paths.stream_paths(self.max_fsevent_paths);
+            let paths = self.requested_paths.roots(self.max_fsevent_paths);
             let same_roots = paths.len() == self.stream_paths.len()
                 && paths.iter().all(|path| self.stream_paths.contains(path));
             if !same_roots {
